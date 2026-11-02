@@ -43,14 +43,14 @@ SlopGene is two programs that share one Rust library, so a digest, a PCR or a ma
 
 | Area | Functions |
 |---|---|
-| Files | `.dna`, `.rna` and `.prot` (byte-for-byte round trips, the default for saving), GenBank, FASTA, JSON |
+| Files | `.dna`, `.rna` and `.prot` (byte-for-byte round trips, the default for saving), GenBank, FASTA, FASTQ, JSON, and Sanger traces (`.ab1`, `.scf`) for reading |
 | Viewing and editing | circular and linear maps, both strands with translations and enzyme cuts, insert, delete, replace, invert, reverse-complement, set origin, topology, features, primers, undo |
 | Enzymes | 581 commercial enzymes from REBASE, named sets, unique cutters, the sites that Dam, Dcm or EcoKI methylation blocks, digests with exact sticky ends and virtual gels |
 | Primers | melting temperatures, pairing scores and design by Primer3's method, binding sites with mismatches |
-| Cloning | PCR, restriction cloning, Gibson, NEBuilder HiFi and In-Fusion assembly, Golden Gate, and the enzymes that cut nearest a marked part |
+| Cloning | PCR, restriction cloning, Gibson, NEBuilder HiFi and In-Fusion assembly, Golden Gate, the enzymes that cut nearest a marked part, and site-directed mutagenesis with the primers that make the change |
 | Protocols | constructions built step by step on a bench of small plasmids that zoom into full maps with the bases under them, with every junction checked |
-| Alignment | sequencing reads or other sequences aligned to a map on either strand and through the origin, with the protein effect of each change and structural changes (deletions, insertions, duplications, inversions, dimers) |
-| Analysis | ORFs in six frames, motif and protein search, mass, pI, feature detection from a library of your own maps |
+| Alignment | Sanger traces, FASTQ reads, whole-plasmid results or other sequences aligned to a map on either strand and through the origin, with low-quality ends trimmed, the protein effect of each change and structural changes (deletions, insertions, duplications, inversions, dimers) |
+| Analysis | ORFs in six frames, motif and protein search, mass, pI, feature detection from a library of your own maps, codon usage, codon optimisation, reverse translation and silent restriction-site changes for 13 hosts |
 | Scripting | a Rhai engine with every function above, from the command line or the app's console |
 
 ## The command line
@@ -63,7 +63,9 @@ slopgene sites pUC19.dna --unique
 slopgene digest pUC19.dna -e EcoRI,PvuII --gel gel.png
 slopgene design-primers pGFP.dna --range 419..1138 --fwd-tail TAAGCAGAATTC
 slopgene align pDoom.dna pDoom_clone3.fa --show
-slopgene verify "sequencing/*.gbk" --refs "maps/"
+slopgene verify "sequencing/*.ab1" --refs "maps/"
+slopgene mutate pGFP.dna --range 500..502 --to GCC -o pGFP_E28A.dna
+slopgene optimize pGFP.dna --feature GFP --table human -o pGFP_human.dna
 slopgene protocol new clone.json --vector pDoom.dna --insert pGFP.dna --cut-out GFP -e EcoRI,BamHI
 slopgene protocol render clone.json -o clone.png
 slopgene run examples/scripts/library_summary.rhai --arg dir=plasmids
@@ -79,6 +81,7 @@ The Debian package puts it in `/usr/bin`.
 A thin top bar holds the open documents, the view switch (Map, Sequence, Split), and the Align and Clone buttons, with the version in the window title.
 The inspector on the right shows the selection, the selected feature and the lists of features, enzymes and primers.
 The command palette (Ctrl+K, or ⌘K on macOS) reaches every action.
+Mutate selection designs the primers that change the selected bases by whole-plasmid PCR and opens the mutant in a new tab, and a selection or a coding feature can become a new file of its own.
 A click on the map or the sequence gives that view the keyboard: typed bases are inserted, Delete and Backspace remove the selection, Shift with the arrows extends it, and Ctrl+Z undoes with the cursor and selection put back.
 New documents save as `.dna`, a document opened from GenBank or FASTA saves back to its own format when that format can hold all of it, and a file changed on disk reloads by itself when it has no unsaved edits, so an agent editing a file with `slopgene edit` shows up in the open window.
 

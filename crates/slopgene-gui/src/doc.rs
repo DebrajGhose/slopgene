@@ -51,6 +51,9 @@ pub fn format_label(format: io::Format) -> &'static str {
         io::Format::GenBank => "GenBank",
         io::Format::Fasta => "FASTA",
         io::Format::Json => "JSON",
+        io::Format::Fastq => "FASTQ",
+        io::Format::Abif => "ABIF trace",
+        io::Format::Scf => "SCF trace",
     }
 }
 

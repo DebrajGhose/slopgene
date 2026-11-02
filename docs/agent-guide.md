@@ -9,7 +9,7 @@ Run `slopgene <command> --help` for every option of a command.
 - **Coordinates are 1-based and inclusive**, as in SnapGene and GenBank. `100..250` covers 151 bases.
 - **Ranges can run through the origin** of a circular sequence. On a 3000 bp plasmid, `2950..50` covers 101 bases.
 - **Strands** are `forward`, `reverse`, `both` or `none`.
-- **Formats** are detected from the file contents. They are SnapGene (`.dna`, `.rna`, `.prot`), GenBank (`.gb`, `.gbk`), FASTA and SlopGene JSON.
+- **Formats** are detected from the file contents. They are SnapGene (`.dna`, `.rna`, `.prot`), GenBank (`.gb`, `.gbk`), FASTA, FASTQ, SlopGene JSON, and Sanger traces (`.ab1`, `.scf`), which are read but never written.
 - **File arguments** accept files, folders and glob patterns such as `"plasmids/**/*.dna"`. Quote patterns so the shell passes them through. SlopGene expands them itself on every platform.
 
 ## Output
@@ -83,6 +83,25 @@ Change them with `--na`, `--mg`, `--dntp` and `--oligo`.
 When no primer passes, the least faulty is returned with its faults as `warnings`.
 Primer3's thermodynamic hairpin and dimer model is not used; the pairing scores are Primer3's alignment scores.
 PCR products carry the primers' own bases, so 5' tails appear in the product.
+
+## Site-directed mutagenesis
+
+| Task | Command |
+|---|---|
+| Change bases and design the primers | `slopgene mutate plasmid.dna --range 1200..1202 --to GCC -o mutant.dna` |
+| Delete bases | `slopgene mutate plasmid.dna --range 1200..1230 -o mutant.dna` |
+| Insert bases after a base | `slopgene mutate plasmid.dna --after 1200 --to GGATCC -o mutant.dna` |
+
+`mutate` makes the change on a circular plasmid and designs the primer pair that makes it by whole-plasmid PCR, as NEB's Q5 site-directed mutagenesis does.
+The two primers anneal back to back.
+A substitution sits inside the forward primer with at least 10 matching bases on its 3' side, an insertion rides on the forward primer's 5' end (split between both primers when longer than 20 bases), and a deletion lies between the primers.
+The product is the whole plasmid as one linear molecule, which kinase, ligase and DpnI close into the mutant while the template is destroyed.
+The primers are judged as `design-primers` judges them, by Primer3's rules, on the bases that pair with the template.
+`--tm` sets the melting temperature to aim for (60 °C unless given) and `--pairs` how many pairs to list.
+The JSON has `label` (the change in the notation of sequence variants, such as `1200A>G`, `1200_1230del` or `1200_1201insGGATCC`), `kind`, `change`, `features`, `effects` (the protein change in each coding feature, such as `GFP: E28A`), `product`, `primers` and `pairs`, each pair with both primers' sequence, annealing length, Tm, GC and warnings.
+With `-o`, the mutant plasmid is written with the best pair's primers in it and the new bases marked as a `variation` feature.
+Without it, the JSON carries the product's sequence.
+A linear template is refused, since the method copies a circle.
 
 ## Cloning
 
@@ -308,6 +327,10 @@ Positions count from 1.
 
 Reads can be whole-plasmid results (GenBank, FASTA, SnapGene) or Sanger reads.
 They align in either orientation and through the origin of a circular map.
+Sanger trace files (`.ab1` from Applied Biosystems instruments, `.scf` from the Staden package) and FASTQ files are read too.
+Their bases carry qualities, and only the stretch the qualities keep is aligned: each base scores 0.05 minus its error probability, and the stretch whose scores add up highest is kept, which is Mott's trimming as phred does it.
+The result then has `read_trimmed` with `start`, `end`, `kept`, `of` and `mean_quality`, and `--no-trim` aligns every base instead.
+`slopgene info read.ab1 --json` shows the same under `trace`, with `mean_quality`, `has_signal` and `trimmed`, and `slopgene convert read.ab1 --to fastq` writes the bases with their qualities.
 `verify` ranks every reference by the k-mers it shares with the read and aligns the read to the best one.
 `--top N` (3 by default) lists N candidates: the aligned best and N - 1 others under `runners_up`.
 
@@ -387,6 +410,25 @@ A match is skipped where the target already has a feature of the same name over 
 It is also skipped where the target has a feature of the same type over nearly the same bases.
 Without `-o` or `--in-place`, the command only reports what it would add.
 
+## Codon usage
+
+| Task | Command |
+|---|---|
+| How a host reads a coding sequence | `slopgene codon-usage plasmid.dna --feature GFP --table human` |
+| The built-in tables | `slopgene codon-usage --tables` |
+| Rewrite a coding sequence for a host | `slopgene optimize plasmid.dna --feature GFP --table human --avoid EcoRI,BamHI -o optimised.dna` |
+| Silent changes that add or remove a site | `slopgene silent-sites plasmid.dna --feature GFP -e XhoI` |
+| Make one of them | `slopgene silent-sites plasmid.dna --feature GFP -e XhoI --apply 1 -o edited.dna` |
+| A coding sequence for a protein | `slopgene reverse-translate MSKGEELFTG --table ecoli -o cds.dna` |
+
+The tables are the codon counts of the Kazusa Codon Usage Database for ecoli, human, mouse, cho, yeast, pichia, fly, insect, arabidopsis, tobacco, bsubtilis, worm and zebrafish, named by key, alias or organism.
+`codon-usage` reports the codon adaptation index (Sharp and Li 1987), the GC and GC3 content, and the codons the host uses in under a tenth of their family, with their positions.
+`optimize` takes the host's most used codon for each residue (`--matched` draws codons at the host's frequencies from `--seed`), then repairs runs longer than `--max-run` (9), GC outside `--gc` (30-70%) in any 50-base window and sites of the `--avoid` enzymes, codon by codon, and lists in `unmet` what it could not repair.
+It writes nothing unless `-o` or `--in-place` is given.
+`silent-sites` lists the substitutions of at most `--max-changes` bases (2) that create or destroy a site of the enzymes without changing the protein, fewest substitutions first, each with the codons it rewrites and the other sites of those enzymes it disturbs.
+`reverse-translate` takes residues or a protein file, and `--mode weighted --seed N` or `--mode degenerate` instead of the most used codons.
+A feature with several segments is refused, since the codon tools work on one stretch of coding sequence.
+
 ## Editing
 
 Edits change the file in place unless `-o` names another file.
@@ -401,12 +443,14 @@ slopgene edit construct.dna replace --range 300..300 --seq T
 slopgene edit construct.dna add-feature --name "His tag" --type CDS --range 801..818 --strand forward
 slopgene edit construct.dna update-feature "His tag" --color "#515faa"
 slopgene edit construct.dna add-primer --name seqF --seq GTAAAACGACGGCCAGT
+slopgene edit construct.dna import-primers primers.txt
 slopgene edit construct.dna origin --at 1500
 slopgene edit construct.dna topology linear
 slopgene edit construct.dna methylation "dam- dcm-"
 ```
 
 A replacement of the same length is a point mutation, and nothing moves.
+`import-primers` reads a FASTA file or a text file with one primer per line, its name and then its sequence separated by a tab, a comma or spaces, and skips primers the file already holds.
 Feature names are matched exactly and without regard to case.
 Use `#N` to pick the Nth feature when names repeat.
 
@@ -428,6 +472,8 @@ Save annotated work as SnapGene `.dna` (`.rna`, `.prot`).
 It keeps everything SlopGene models, and SnapGene opens what SlopGene writes.
 GenBank keeps features and their colours, but primers survive only as `primer_bind` features, and sticky ends are lost.
 FASTA keeps only the name and the bases.
+FASTQ keeps the bases and their qualities, so it suits a read.
+Trace files are read, never written.
 SlopGene JSON keeps everything but is read by SlopGene alone.
 
 An edit written back into its own file never drops anything silently.

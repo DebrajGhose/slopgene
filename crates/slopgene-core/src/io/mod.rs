@@ -6,8 +6,10 @@
 //! half-written file.
 
 pub mod fasta;
+pub mod fastq;
 pub mod genbank;
 pub mod snapgene;
+pub mod trace;
 
 use crate::error::{Error, Result};
 use crate::model::{Document, Ends, Molecule};
@@ -22,10 +24,16 @@ pub enum Format {
     Fasta,
     /// SlopGene's JSON document schema (see [`crate::json`]).
     Json,
+    /// Reads with a quality per base.
+    Fastq,
+    /// Sanger traces from Applied Biosystems instruments (`.ab1`). Read only.
+    Abif,
+    /// Sanger traces in the Staden package's format (`.scf`). Read only.
+    Scf,
 }
 
 impl Format {
-    pub const ALL: [Format; 4] = [Format::SnapGene, Format::GenBank, Format::Fasta, Format::Json];
+    pub const ALL: [Format; 7] = [Format::SnapGene, Format::GenBank, Format::Fasta, Format::Json, Format::Fastq, Format::Abif, Format::Scf];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -33,7 +41,15 @@ impl Format {
             Format::GenBank => "genbank",
             Format::Fasta => "fasta",
             Format::Json => "json",
+            Format::Fastq => "fastq",
+            Format::Abif => "abif",
+            Format::Scf => "scf",
         }
+    }
+
+    /// Whether SlopGene writes the format. Trace files are only read.
+    pub fn writable(self) -> bool {
+        !matches!(self, Format::Abif | Format::Scf)
     }
 
     /// Parse a format name or extension: `dna`, `snapgene`, `gb`, `gbk`, `genbank`, `fasta`,
@@ -44,6 +60,9 @@ impl Format {
             "genbank" | "gb" | "gbk" | "gbff" | "genbank-file" | "ape" | "str" => Some(Format::GenBank),
             "fasta" | "fa" | "fas" | "fna" | "faa" | "ffn" | "seq" | "fsa" => Some(Format::Fasta),
             "json" => Some(Format::Json),
+            "fastq" | "fq" => Some(Format::Fastq),
+            "abif" | "ab1" | "abi" => Some(Format::Abif),
+            "scf" => Some(Format::Scf),
             _ => None,
         }
     }
@@ -61,6 +80,9 @@ impl Format {
             (Format::GenBank, _) => "gb",
             (Format::Fasta, _) => "fasta",
             (Format::Json, _) => "json",
+            (Format::Fastq, _) => "fastq",
+            (Format::Abif, _) => "ab1",
+            (Format::Scf, _) => "scf",
         }
     }
 }
@@ -69,6 +91,12 @@ impl Format {
 pub fn detect(bytes: &[u8], path: Option<&Path>) -> Option<Format> {
     if snapgene::is_snapgene(bytes) {
         return Some(Format::SnapGene);
+    }
+    if trace::is_abif(bytes) {
+        return Some(Format::Abif);
+    }
+    if trace::is_scf(bytes) {
+        return Some(Format::Scf);
     }
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let start = head.trim_start_matches('\u{feff}').trim_start();
@@ -80,6 +108,9 @@ pub fn detect(bytes: &[u8], path: Option<&Path>) -> Option<Format> {
     }
     if start.starts_with('{') {
         return Some(Format::Json);
+    }
+    if start.starts_with('@') {
+        return Some(Format::Fastq);
     }
     path.and_then(Format::from_path)
 }
@@ -96,6 +127,9 @@ pub fn read_bytes(bytes: &[u8], format: Option<Format>) -> Result<Vec<Document>>
             let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| Error::Parse(format!("JSON: {e}")))?;
             crate::json::documents_from_value(&value)
         }
+        Format::Fastq => fastq::read(&text()?),
+        Format::Abif => Ok(vec![trace::read_abif(bytes)?]),
+        Format::Scf => Ok(vec![trace::read_scf(bytes)?]),
     }
 }
 
@@ -142,6 +176,13 @@ pub fn to_bytes(doc: &Document, format: Format) -> Result<Vec<u8>> {
             text.push('\n');
             text.into_bytes()
         }
+        Format::Fastq => fastq::write(doc)?.into_bytes(),
+        Format::Abif | Format::Scf => {
+            return Err(Error::Unsupported(format!(
+                "SlopGene reads {} trace files but does not write them; save the read as .dna, FASTQ or FASTA",
+                format.name()
+            )));
+        }
     })
 }
 
@@ -154,7 +195,8 @@ pub fn losses(doc: &Document, format: Format) -> Vec<&'static str> {
     let mut lost = Vec::new();
     match format {
         Format::SnapGene | Format::Json => {}
-        Format::Fasta => {
+        Format::Abif | Format::Scf => lost.push("any change (trace files are read only)"),
+        Format::Fasta | Format::Fastq => {
             if !doc.features.is_empty() {
                 lost.push("features");
             }

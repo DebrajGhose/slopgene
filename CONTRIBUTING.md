@@ -23,7 +23,7 @@ A pull request should pass the format check, the lints and the tests.
 
 ### Tests that use SnapGene
 
-Three tests compare SlopGene with SnapGene.
+Four tests compare SlopGene with SnapGene.
 Each of them passes without checking anything when SnapGene's files are absent.
 
 - `crates/slopgene-core/tests/corpus.rs` reads and rewrites every SnapGene and GenBank file it finds and checks that the bytes come back unchanged.
@@ -32,6 +32,9 @@ Each of them passes without checking anything when SnapGene's files are absent.
   Every SnapGene file should come back identical byte for byte.
 - `crates/slopgene-core/tests/snapgene_parity.rs` repeats the PCR, restriction cloning and Golden Gate workflows of SnapGene's sample project.
   It finds the sample project in SnapGene's installation folder, or where `SLOPGENE_SNAPGENE_SAMPLES` points.
+- `crates/slopgene-core/tests/traces.rs` reads the two SCF traces of that sample project, trims them by quality and aligns them to their reference map.
+  It also reads every `.ab1`, `.scf` and `.fastq` file in the folders `SLOPGENE_TRACES` names (separated like `SLOPGENE_CORPUS`) and checks that each comes back consistent.
+  Run it after any change to `io/trace.rs` or `io/fastq.rs`.
 - `crates/slopgene-core/tests/snapgene_opens.rs` has SnapGene's own command-line converter read `.dna` files that SlopGene edited, created and converted.
   It launches SnapGene, so it runs only when `SLOPGENE_SNAPGENE_EXE` names the program, as in `SLOPGENE_SNAPGENE_EXE='C:\Program Files\SnapGene\SnapGene.exe'`.
   Run it after any change to `io/snapgene.rs`.

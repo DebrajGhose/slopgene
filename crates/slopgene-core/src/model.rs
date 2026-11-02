@@ -544,6 +544,76 @@ pub struct SnapGeneRaw {
     pub description_html: Option<(String, String)>,
 }
 
+/// What a sequencing read's file adds to its called bases: the quality of each call, the sample
+/// at which each call's peak sits, and the signal of the four dyes. A FASTQ read has the
+/// qualities alone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trace {
+    /// The Phred quality of each called base, one per base, or empty when the file gave none.
+    pub quality: Vec<u8>,
+    /// The sample at which each called base's peak sits, one per base, or empty.
+    pub peaks: Vec<u32>,
+    /// The signal of the four dyes in A, C, G, T order, one value per sample, or empty.
+    pub channels: [Vec<u16>; 4],
+    /// The bases worth keeping, as Mott's trimming judges them from the qualities (see
+    /// [`Trace::trim`]). The whole read when there are no qualities.
+    pub trimmed: Span,
+}
+
+impl Trace {
+    /// The error probability a base must beat to count as good: 0.05, a Phred quality of 13,
+    /// which is what phred's own trimming uses.
+    pub const TRIM_CUTOFF: f64 = 0.05;
+
+    /// Which channel a base's dye is in: A, C, G and T are 0 to 3.
+    pub fn channel_of(base: u8) -> Option<usize> {
+        match base.to_ascii_uppercase() {
+            b'A' => Some(0),
+            b'C' => Some(1),
+            b'G' => Some(2),
+            b'T' | b'U' => Some(3),
+            _ => None,
+        }
+    }
+
+    /// Whether the read has a quality for each of its `len` bases.
+    pub fn has_quality(&self, len: usize) -> bool {
+        self.quality.len() == len && self.quality.iter().any(|&q| q > 0)
+    }
+
+    /// The stretch of the `len` bases worth keeping, by Mott's trimming. Each base scores the
+    /// cutoff minus its error probability, and the stretch whose scores add up highest is kept,
+    /// so a run of good bases survives an occasional poor call while the poor ends go. The whole
+    /// read when it has no qualities, and nothing when no stretch adds up above zero.
+    pub fn trim(&self, len: usize, cutoff: f64) -> Span {
+        if !self.has_quality(len) {
+            return Span::new(0, len);
+        }
+        // Kadane's walk: restart the sum wherever it has fallen to nothing.
+        let mut best = (0.0f64, 0usize, 0usize);
+        let mut sum = 0.0;
+        let mut start = 0;
+        for (ii, &q) in self.quality.iter().enumerate() {
+            let score = cutoff - 10f64.powf(-f64::from(q) / 10.0);
+            if sum <= 0.0 {
+                sum = score;
+                start = ii;
+            } else {
+                sum += score;
+            }
+            if sum > best.0 {
+                best = (sum, start, ii + 1);
+            }
+        }
+        if best.0 > 0.0 { Span::new(best.1, best.2) } else { Span::new(0, 0) }
+    }
+
+    /// The mean quality of the called bases, or 0 without qualities.
+    pub fn mean_quality(&self) -> f64 {
+        if self.quality.is_empty() { 0.0 } else { self.quality.iter().map(|&q| f64::from(q)).sum::<f64>() / self.quality.len() as f64 }
+    }
+}
+
 /// Format-specific leftovers for lossless round trips.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RawData {
@@ -567,6 +637,9 @@ pub struct Document {
     pub methylation: Methylation,
     pub meta: Meta,
     pub raw: RawData,
+    /// What a sequencing read's file adds to the bases: qualities, peaks and the signal. `None`
+    /// for anything that is not a read, and dropped by any edit of the bases.
+    pub trace: Option<Trace>,
 }
 
 impl Document {
@@ -585,6 +658,16 @@ impl Document {
 
     pub fn is_circular(&self) -> bool {
         self.topology == Topology::Circular
+    }
+
+    /// The bases worth using when the document is a sequencing read: the stretch its trace's
+    /// qualities keep (see [`Trace::trim`]). The whole sequence otherwise, and also when the
+    /// trimming would keep nothing, so a poor read is still reported rather than ignored.
+    pub fn usable(&self) -> Span {
+        match &self.trace {
+            Some(trace) if !trace.trimmed.is_empty() && trace.trimmed.end <= self.len() => trace.trimmed,
+            _ => Span::new(0, self.len()),
+        }
     }
 
     /// The sequence as text. Sequences are ASCII, so this never fails.
@@ -659,6 +742,24 @@ mod tests {
         feature.normalize(100, true);
         assert_eq!(feature.segments[0].span, Span::new(90, 100));
         assert_eq!(feature.span(100), Span::new(90, 110));
+    }
+
+    #[test]
+    fn trimming_keeps_the_best_stretch_of_a_read() {
+        // Poor ends, a good middle with one poor call in it, and a poor tail.
+        let quality: Vec<u8> = [vec![5u8; 6], vec![40u8; 20], vec![2u8], vec![40u8; 20], vec![4u8; 8]].concat();
+        let trace = Trace { quality: quality.clone(), ..Trace::default() };
+        assert_eq!(trace.trim(quality.len(), Trace::TRIM_CUTOFF), Span::new(6, 47));
+        // Without qualities everything is kept; with nothing good, nothing is.
+        assert_eq!(Trace::default().trim(10, Trace::TRIM_CUTOFF), Span::new(0, 10));
+        let poor = Trace { quality: vec![3; 10], ..Trace::default() };
+        assert!(poor.trim(10, Trace::TRIM_CUTOFF).is_empty());
+        // A document falls back to the whole sequence when the trimming keeps nothing.
+        let mut doc = Document::new_dna("r", b"ACGTACGTAC", Topology::Linear);
+        doc.trace = Some(Trace { quality: vec![3; 10], trimmed: Span::new(0, 0), ..Trace::default() });
+        assert_eq!(doc.usable(), Span::new(0, 10));
+        doc.trace = Some(Trace { quality: vec![40; 10], trimmed: Span::new(2, 9), ..Trace::default() });
+        assert_eq!(doc.usable(), Span::new(2, 9));
     }
 
     #[test]

@@ -6,10 +6,12 @@
 //! origin (`2600..50`). File arguments accept folders and glob patterns (`lab/**/*.dna`).
 
 mod cloning_cmd;
+mod codon_cmd;
 mod design_cmd;
 mod edit_cmd;
 mod enzyme_cmd;
 mod inspect;
+mod mutate_cmd;
 mod protocol_cmd;
 mod render_cmd;
 mod update_cmd;
@@ -352,6 +354,9 @@ enum Command {
         /// (or PNG when the name ends in .png).
         #[arg(long, value_name = "FILE")]
         map: Option<String>,
+        /// Align every base of a trace or FASTQ read, not only the stretch its qualities keep.
+        #[arg(long)]
+        no_trim: bool,
     },
     /// Match each read to its best reference among many, align, and report the verdicts.
     Verify {
@@ -367,6 +372,120 @@ enum Command {
         /// How many candidate references to list per read.
         #[arg(long, default_value_t = 3)]
         top: usize,
+        /// Align every base of each trace or FASTQ read, not only the stretch its qualities keep.
+        #[arg(long)]
+        no_trim: bool,
+    },
+    /// Site-directed mutagenesis: change bases and design the primers that make it by
+    /// whole-plasmid PCR.
+    Mutate {
+        path: String,
+        /// The bases to change, such as 1200..1202.
+        #[arg(long)]
+        range: Option<String>,
+        /// Put the new bases after this base instead of changing a range.
+        #[arg(long)]
+        after: Option<usize>,
+        /// The new bases. Leave it out to delete the range.
+        #[arg(long, default_value = "")]
+        to: String,
+        /// Melting temperature to aim for (°C), for the part of each primer that pairs with the
+        /// template.
+        #[arg(long, default_value_t = 60.0)]
+        tm: f64,
+        /// How many primer pairs to list, best first.
+        #[arg(long, default_value_t = 3)]
+        pairs: usize,
+        /// Write the mutant plasmid here, with the best pair's primers in it.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// How a host reads a coding sequence (CAI, GC, rare codons), or the built-in codon usage
+    /// tables.
+    CodonUsage {
+        /// The file with the coding sequence (leave out with --tables).
+        path: Option<String>,
+        #[arg(long)]
+        range: Option<String>,
+        #[arg(long)]
+        feature: Option<String>,
+        /// The host's table: ecoli, human, mouse, cho, yeast, pichia, fly, insect, arabidopsis,
+        /// tobacco, bsubtilis, worm or zebrafish.
+        #[arg(long, default_value = "ecoli")]
+        table: String,
+        /// List the built-in tables.
+        #[arg(long)]
+        tables: bool,
+    },
+    /// Write a coding sequence for a protein with a host's codon usage.
+    ReverseTranslate {
+        /// The protein, as residues or as a protein file.
+        protein: String,
+        #[arg(long, default_value = "ecoli")]
+        table: String,
+        /// frequent (the host's most used codon each time), weighted (drawn at the host's
+        /// frequencies) or degenerate (IUPAC codes for every codon of each residue).
+        #[arg(long, default_value = "frequent")]
+        mode: String,
+        /// Seed for the weighted mode, so a run can be repeated.
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Name of the new DNA document.
+        #[arg(long)]
+        name: Option<String>,
+        /// Write the coding sequence as a new DNA file.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Rewrite a coding sequence with a host's preferred codons, keeping the protein.
+    Optimize {
+        path: String,
+        #[arg(long)]
+        range: Option<String>,
+        #[arg(long)]
+        feature: Option<String>,
+        #[arg(long, default_value = "ecoli")]
+        table: String,
+        /// Enzymes whose sites the new sequence must not hold.
+        #[arg(long)]
+        avoid: Option<String>,
+        /// Draw codons at the host's frequencies instead of taking its most used codon each time.
+        #[arg(long)]
+        matched: bool,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Longest run of one base allowed (0 for no limit).
+        #[arg(long, default_value_t = 9)]
+        max_run: usize,
+        /// GC content allowed in every 50-base window, as LOW-HIGH percent, or none.
+        #[arg(long, default_value = "30-70")]
+        gc: String,
+        /// Write the result as a new file.
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Change the file itself.
+        #[arg(long)]
+        in_place: bool,
+    },
+    /// Silent changes that add or remove a restriction site inside a coding sequence.
+    SilentSites {
+        path: String,
+        #[arg(long)]
+        range: Option<String>,
+        #[arg(long)]
+        feature: Option<String>,
+        /// Enzymes to add or remove sites of: names or a set.
+        #[arg(short, long)]
+        enzymes: String,
+        /// Most bases one change may swap (1 or 2).
+        #[arg(long, default_value_t = 2)]
+        max_changes: usize,
+        /// Make change N of the list.
+        #[arg(long)]
+        apply: Option<usize>,
+        /// With --apply, write the result here instead of into the file.
+        #[arg(short, long)]
+        output: Option<String>,
     },
     /// Restriction cloning: cut vector and insert with the same enzymes and ligate.
     Clone {
@@ -795,6 +914,9 @@ enum EditCommand {
     RemovePrimer { name: String },
     /// Recompute every primer's binding sites.
     RefreshPrimers,
+    /// Add the primers listed in a file: FASTA, or one primer per line as "name sequence"
+    /// (separated by a tab, a comma or spaces).
+    ImportPrimers { file: String },
 }
 
 #[derive(Subcommand)]
@@ -861,6 +983,7 @@ fn run(command: Command) -> anyhow::Result<Output> {
                 EditCommand::AddPrimer { name, seq, description } => EditOp::AddPrimer { name, seq, description },
                 EditCommand::RemovePrimer { name } => EditOp::RemovePrimer { name },
                 EditCommand::RefreshPrimers => EditOp::RefreshPrimers,
+                EditCommand::ImportPrimers { file } => EditOp::ImportPrimers { file },
             };
             edit_cmd::run(&path, op, output.as_deref(), dry_run)
         }
@@ -891,7 +1014,39 @@ fn run(command: Command) -> anyhow::Result<Output> {
         }
         Command::Guide => Ok(Output::new(serde_json::json!({ "guide": GUIDE }), GUIDE)),
         Command::Update { install } => update_cmd::update(install),
-        Command::Align { reference, read, show, width, map } => verify_cmd::align(&reference, &read, show.then_some(width), map.as_deref()),
+        Command::Align { reference, read, show, width, map, no_trim } => verify_cmd::align(&reference, &read, show.then_some(width), map.as_deref(), !no_trim),
+        Command::Mutate { path, range, after, to, tm, pairs, output } => {
+            mutate_cmd::mutate(&mutate_cmd::MutatePlan { path: &path, range: range.as_deref(), after, to: &to, tm, pairs, output: output.as_deref() })
+        }
+        Command::CodonUsage { path, range, feature, table, tables } => {
+            if tables {
+                codon_cmd::tables()
+            } else {
+                let path = path.ok_or_else(|| anyhow::anyhow!("give a file with the coding sequence, or --tables"))?;
+                codon_cmd::usage(&path, range.as_deref(), feature.as_deref(), &table)
+            }
+        }
+        Command::ReverseTranslate { protein, table, mode, seed, name, output } => {
+            codon_cmd::reverse_translate(&protein, &table, &mode, seed, name.as_deref(), output.as_deref())
+        }
+        Command::Optimize { path, range, feature, table, avoid, matched, seed, max_run, gc, output, in_place } => {
+            codon_cmd::optimize(&codon_cmd::OptimizePlan {
+                path: &path,
+                range: range.as_deref(),
+                feature: feature.as_deref(),
+                table: &table,
+                avoid: avoid.as_deref(),
+                matched,
+                seed,
+                max_run,
+                gc: Some(&gc),
+                output: output.as_deref(),
+                in_place,
+            })
+        }
+        Command::SilentSites { path, range, feature, enzymes, max_changes, apply, output } => {
+            codon_cmd::silent_sites(&path, range.as_deref(), feature.as_deref(), &enzymes, max_changes, apply, output.as_deref())
+        }
         Command::Clone { vector, insert, enzymes, output } => cloning_cmd::clone_cmd(&vector, &insert, &enzymes, output.as_deref()),
         Command::Assemble { fragments, min_overlap, linear, output } => cloning_cmd::assemble(&fragments, min_overlap, linear, output.as_deref()),
         Command::GoldenGate { parts, enzyme, output } => cloning_cmd::golden_gate_cmd(&parts, &enzyme, output.as_deref()),
@@ -959,7 +1114,7 @@ fn run(command: Command) -> anyhow::Result<Output> {
         Command::Annotate { files, library, min_identity, min_length, output, in_place, save_library } => {
             cloning_cmd::annotate(&files.paths, files.recursive, &library, min_identity, min_length, output.as_deref(), in_place, save_library.as_deref())
         }
-        Command::Verify { reads, refs, recursive, top } => verify_cmd::verify(&reads, &refs, recursive, top),
+        Command::Verify { reads, refs, recursive, top, no_trim } => verify_cmd::verify(&reads, &refs, recursive, top, !no_trim),
         Command::Run { .. } => unreachable!("handled in main"),
     }
 }

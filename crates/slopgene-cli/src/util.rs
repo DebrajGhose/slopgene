@@ -76,7 +76,7 @@ pub fn refuse_lossy_in_place(doc: &Document, path: &Path) -> Result<()> {
 
 /// Parse a format name given on the command line.
 pub fn parse_format(name: &str) -> Result<Format> {
-    Format::from_name(name).ok_or_else(|| anyhow!("unknown format '{name}' (use dna, genbank, fasta or json)"))
+    Format::from_name(name).ok_or_else(|| anyhow!("unknown format '{name}' (use dna, genbank, fasta, fastq or json)"))
 }
 
 /// The enzyme database: `SLOPGENE_ENZYMES` (a TSV file) when set, otherwise the built-in one.

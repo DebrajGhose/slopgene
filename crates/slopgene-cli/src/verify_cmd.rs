@@ -46,20 +46,48 @@ fn differences_text(aln: &Alignment, limit: usize) -> String {
     text
 }
 
+/// The bases of a read to align: with `trim`, the stretch a trace's qualities keep, and the
+/// whole read otherwise. The span comes back when it is less than the whole read.
+fn read_bases(read: &Document, trim: bool) -> (Vec<u8>, Option<Span>) {
+    let usable = if trim { read.usable() } else { Span::new(0, read.len()) };
+    if usable.len() < read.len() { (read.subseq(usable), Some(usable)) } else { (read.seq.clone(), None) }
+}
+
+/// What the trimming kept of a read, as JSON with 1-based positions.
+fn trimmed_json(read: &Document, kept: Span) -> Value {
+    let (start, end) = kept.to_1based(read.len());
+    let mut value = json!({ "start": start, "end": end, "kept": kept.len(), "of": read.len() });
+    if let Some(trace) = read.trace.as_ref().filter(|t| t.has_quality(read.len())) {
+        value["mean_quality"] = json!((trace.mean_quality() * 10.0).round() / 10.0);
+    }
+    value
+}
+
+/// The same in a line of text.
+fn trimmed_text(read: &Document, kept: Span) -> String {
+    let (start, end) = kept.to_1based(read.len());
+    format!("read: bases {}..{} of {} kept, the ends trimmed by quality (--no-trim keeps them)\n", thousands(start), thousands(end), thousands(read.len()))
+}
+
 /// Align one read to one reference. With `show` (columns per line), the output also holds the
 /// aligned bases: written out in the text, and as two gapped rows in the JSON. With `map`, the
 /// reference map is drawn to that file with the read as a ring and its differences marked.
-pub fn align(reference: &str, read: &str, show: Option<usize>, map: Option<&str>) -> Result<Output> {
+pub fn align(reference: &str, read: &str, show: Option<usize>, map: Option<&str>, trim: bool) -> Result<Output> {
     let ref_doc = load(Path::new(reference))?;
     let read_doc = load(Path::new(read))?;
     let index = KmerIndex::new(&ref_doc.seq, ref_doc.is_circular());
-    let Some(aln) = align_read_with(&ref_doc, &index, &read_doc.seq, read_doc.is_circular()) else {
+    let (bases, kept) = read_bases(&read_doc, trim);
+    let Some(aln) = align_read_with(&ref_doc, &index, &bases, read_doc.is_circular()) else {
         bail!("{} does not align to {} (no shared 15-mers)", read_doc.name, ref_doc.name);
     };
     let mut value = aln.to_json();
     value["reference"] = json!(ref_doc.name);
     value["read"] = json!(read_doc.name);
     let mut text = format!("{} vs {}: {}\n", read_doc.name, ref_doc.name, aln.summary());
+    if let Some(kept) = kept {
+        value["read_trimmed"] = trimmed_json(&read_doc, kept);
+        text.push_str(&trimmed_text(&read_doc, kept));
+    }
     text.push_str(&format!("method: {}\n", align::method_line()));
     text.push_str(&events_text(&aln));
     text.push_str(&differences_text(&aln, 60));
@@ -80,7 +108,7 @@ pub fn align(reference: &str, read: &str, show: Option<usize>, map: Option<&str>
 }
 
 /// For every read, find the best reference, align, and report.
-pub fn verify(reads: &[String], refs: &[String], recursive: bool, top: usize) -> Result<Output> {
+pub fn verify(reads: &[String], refs: &[String], recursive: bool, top: usize, trim: bool) -> Result<Output> {
     let read_paths = expand_paths(reads, recursive)?;
     let ref_paths = expand_paths(refs, recursive)?;
     let references: Vec<(PathBuf, Document)> =
@@ -95,11 +123,12 @@ pub fn verify(reads: &[String], refs: &[String], recursive: bool, top: usize) ->
         .map(|path| {
             let outcome = (|| -> Result<(Value, String)> {
                 let read = load(path)?;
-                let ranked = rank_references(&read.seq, &indexes);
+                let (bases, kept) = read_bases(&read, trim);
+                let ranked = rank_references(&bases, &indexes);
                 let (best, score) = ranked[0];
                 let (ref_path, reference) = &references[best];
                 // A read that shares no 15-mer with even the best reference is no match at all.
-                let Some(aln) = align_read_with(reference, &indexes[best].1, &read.seq, read.is_circular()) else {
+                let Some(aln) = align_read_with(reference, &indexes[best].1, &bases, read.is_circular()) else {
                     let value = json!({ "read": read.name, "read_path": path_text(path), "reference": reference.name,
                         "reference_path": path_text(ref_path), "verdict": "not this plasmid", "identity": 0.0, "events": [], "differences": [] });
                     return Ok((value, format!("{}\n  best: {}: not this plasmid (no shared sequence)\n", read.name, reference.name)));
@@ -118,6 +147,10 @@ pub fn verify(reads: &[String], refs: &[String], recursive: bool, top: usize) ->
                 value["kmer_containment"] = json!((score * 10000.0).round() / 100.0);
                 value["runners_up"] = Value::Array(others);
                 let mut text = format!("{}\n  best: {}: {}\n", read.name, reference.name, aln.summary());
+                if let Some(kept) = kept {
+                    value["read_trimmed"] = trimmed_json(&read, kept);
+                    text.push_str(&format!("  {}", trimmed_text(&read, kept)));
+                }
                 // A read that is not this plasmid differs everywhere; listing that is noise.
                 if aln.verdict() != "not this plasmid" {
                     let detail = events_text(&aln) + differences_text(&aln, 40).as_str();

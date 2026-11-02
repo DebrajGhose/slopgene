@@ -88,7 +88,9 @@ pub fn pcr(template: &Document, forward: &Primer, reverse: &Primer, rules: &Bind
     let top_full = alphabet::upper(top_primer.seq.as_bytes());
     let bottom_full_rc = alphabet::revcomp(&alphabet::upper(bottom_primer.seq.as_bytes()));
     let top_tail = top_full.len() - top_site.annealed;
-    let inner_start = top_site.span.end;
+    // A forward site that runs through the origin ends past the last base, so the region after
+    // it starts back at the first bases.
+    let inner_start = if circular { top_site.span.end % seq_len } else { top_site.span.end };
     let inner_end = if circular && bottom_site.span.start < inner_start { bottom_site.span.start + seq_len } else { bottom_site.span.start };
 
     let mut product_seq = top_full.clone();

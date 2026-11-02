@@ -73,6 +73,8 @@ fn overlap_len(a: Span, b: Span, seq_len: usize) -> usize {
 
 /// Apply a span mapping to every feature segment and primer site, dropping what disappears.
 fn remap(doc: &mut Document, mut map: impl FnMut(Span) -> Option<Span>) {
+    // A read's trace describes the bases as they were called, so an edit leaves it behind.
+    doc.trace = None;
     for feature in &mut doc.features {
         feature.segments.retain_mut(|segment| match map(segment.span) {
             Some(span) => {
@@ -154,6 +156,7 @@ pub fn replace(doc: &mut Document, span: Span, bases: &[u8]) -> Result<()> {
             let pos = (span.start + ii) % seq_len;
             doc.seq[pos] = b;
         }
+        doc.trace = None;
         return Ok(());
     }
     if span.is_empty() {

@@ -106,7 +106,7 @@ SlopGene's scripts follow the same conventions as its command line.
 
 | Function | What it does |
 |---|---|
-| `open(path) -> Doc` | Open a SnapGene, GenBank, FASTA or JSON file (the first record when it holds several). |
+| `open(path) -> Doc` | Open a SnapGene, GenBank, FASTA, FASTQ, trace (.ab1, .scf) or JSON file (the first record when it holds several). |
 | `open_all(path) -> [Doc]` | Every record in a file. |
 | `new_dna(name, seq) -> Doc` | A new linear DNA document. |
 | `new_dna(name, seq, topology) -> Doc` | A new DNA document that is `"linear"` or `"circular"`. |
@@ -132,6 +132,8 @@ The format of a file is detected from its contents, so the extension does not ne
 | `doc.path` | The file the document was opened from or last saved to, or `""` for a new document. |
 | `doc.features` | Every feature as a map (see below). |
 | `doc.primers` | Every primer as a map with name, sequence, length, description and sites. |
+| `doc.trimmed` | For a read with qualities, the stretch they keep as a map with start, end and length; `()` for any other document. |
+| `doc.quality` | The quality of each base as the characters FASTQ uses, or `""` for a document without qualities. |
 | `doc.to_map() -> map` | The whole document as a map with the content of `to_json`. |
 | `doc.to_json() -> string` | The whole document as SlopGene document JSON. |
 | `doc.to_string() -> string` | The name, length and topology on one line, which is what `print(doc)` shows. |
@@ -171,6 +173,8 @@ Each primer site has `start`, `end`, `strand` and `tm`, the melting temperature 
 | `doc.add_primer(name, seq) -> map` | Add a primer and find where it binds. |
 | `doc.remove_primer(name) -> int` | Remove every primer with this name and return how many were removed. |
 | `doc.refresh_primers()` | Recompute where every primer binds. |
+| `doc.optimize(feature, table) -> map` | Rewrite a coding feature with a host's most used codons, keeping the protein, and report the CAI and GC before and after. |
+| `doc.optimize(feature, table, options) -> map` | The same, with the options `avoid` (enzymes whose sites to keep out), `matched` (draw codons at the host's frequencies), `seed`, `max_run`, `gc_low` and `gc_high` (percent). |
 
 Features move with every edit, so they keep covering the same bases.
 A replacement of the same length is a point mutation, and nothing moves.
@@ -242,8 +246,20 @@ A site cut outside itself (a type IIS enzyme) shows the cut offsets, as in `GGTC
 | `align(reference, read) -> map` | The alignment of a read to a reference: verdict, identity, coverage, structural changes and each difference. |
 | `doc.annotate(library) -> [map]` | Add the library features found at 95% identity or more, and return the added features. |
 | `doc.annotate(library, min_identity) -> [map]` | Add the library features found at this identity in percent or more. |
+| `doc.codon_usage(feature, table) -> map` | How a host reads a coding feature: `codons`, `cai`, `gc_percent`, `gc3_percent` and `rare_codons`. |
+| `doc.silent_sites(feature, enzymes) -> [map]` | Silent substitutions of up to two bases that add or remove a site of the enzymes inside a coding feature, each with its `site`, `substitutions`, `codons` and `side_effects`. |
+| `doc.silent_sites(feature, enzymes, max_changes) -> [map]` | The same, with at most this many substitutions per change (1 or 2). |
 
 DNA motifs may use IUPAC codes such as `N`, `R` and `Y`.
+
+A read opened from a trace file (`.ab1`, `.scf`) or a FASTQ file carries a quality for each base.
+`align` then aligns only the stretch the qualities keep, which `doc.trimmed` names, and adds `read_trimmed` (`start`, `end`, `kept`, `of`) to its result.
+`doc.subseq(1, doc.length)` still gives every called base.
+
+The codon tools take a host's table by its key, such as `"ecoli"`, `"human"`, `"mouse"`, `"cho"` or `"yeast"`, or by the organism's name.
+`codon_tables()` lists them.
+`optimize` changes the document, so copy it first to keep the original.
+A silent change is made with `doc.replace(position, position, base)` for each of its substitutions.
 
 `align` finds the read in either orientation and through the origin of a circular reference.
 It chains shared 15-mers across insertions and deletions of any size, as SnapGene and minimap2 do.
@@ -295,6 +311,10 @@ read.save("results/clone7_annotated.dna");
 | `doc.excision(start, end, left, right) -> map` | What cutting with `left` before the region and `right` after it gives: the piece that holds the region, its ends and its direction. |
 | `doc.excision(start, end, left, right, options) -> map` | The same, with the option vector, on which the pair is checked too. |
 | `doc.pcr(fwd, rev) -> Doc` | The PCR product of two primers, given as sequences or as names of primers in the document. |
+| `doc.mutagenesis(start, end, to) -> map` | Site-directed mutagenesis: the bases from start to end become `to` (`""` deletes them), with the mutant plasmid as `product`, its `label`, `effects`, the `forward` and `reverse` primers that make it by whole-plasmid PCR, and the `pairs` designed. |
+| `doc.mutagenesis(start, end, to, options) -> map` | The same, with the options `tm` (the melting temperature to aim for) and `pairs` (how many to design). |
+| `doc.mutagenesis_insert(after, to) -> map` | Site-directed mutagenesis that puts the bases `to` after base `after`. |
+| `doc.mutagenesis_insert(after, to, options) -> map` | The same, with the options `tm` and `pairs`. |
 | `ligate(left, right) -> Doc` | Join two linear fragments whose facing ends are compatible. |
 | `circularize(fragment) -> Doc` | Close a linear fragment whose two ends are compatible. |
 | `restriction_clone(vector, insert, enzymes) -> [Doc]` | Cut both molecules with the same enzymes and ligate, giving one product per orientation that fits. |
@@ -411,6 +431,10 @@ for step in run.steps {
 | `translate(seq, table) -> string` | The protein from the first base, with the NCBI genetic code of this table number. |
 | `tm(seq) -> float` | The melting temperature as Primer3 computes it (SantaLucia 1998, at Primer3's default conditions). |
 | `primer_report(seq) -> map` | Length, tm, gc_percent, Primer3's self_any and self_end pairing scores and end_stability, self_dimer, three_prime_dimer, hairpin_stem and warnings for an oligo. |
+| `reverse_translate(protein, table) -> string` | A coding sequence for the protein with the host's most used codon for each residue. |
+| `reverse_translate(protein, table, options) -> string` | The same, with the options `mode` (`"frequent"`, `"weighted"` or `"degenerate"`) and `seed` (for the weighted draw). |
+| `cai(cds, table) -> float` | The codon adaptation index of a coding sequence for a host (Sharp and Li 1987), from 0 to 1. |
+| `codon_tables() -> [map]` | The built-in codon usage tables, each with `key`, `organism`, `aliases` and `taxid`. |
 
 `tm` uses the parameters of SantaLucia (1998) with 50 mM Na+ and 250 nM oligo.
 These are the conditions SnapGene assumes by default.

@@ -40,6 +40,9 @@ pub fn summary(path: &std::path::Path, doc: &Document) -> Value {
     if doc.molecule == Molecule::Dna {
         obj["methylation"] = json!(doc.methylation.describe());
     }
+    if let Some(trace) = &doc.trace {
+        obj["trace"] = json::trace_to_value(trace, doc.len(), false);
+    }
     if doc.molecule == Molecule::Dna && !doc.is_circular() && (doc.ends.left != Overhang::Blunt || doc.ends.right != Overhang::Blunt) {
         obj["ends"] = json!({ "left": doc.ends.left.describe(), "right": doc.ends.right.describe() });
     }

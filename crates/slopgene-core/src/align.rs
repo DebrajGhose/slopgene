@@ -792,23 +792,7 @@ fn finish(reference: &Document, index: &KmerIndex, pass: Pass, whole: bool) -> A
     // annotate as CDS (payloads are often drawn as misc_feature). Only ORFs that overlap an
     // annotated coding element on the same strand (a CDS, signal peptide, mature peptide or
     // gene) count; chance ORFs in backbone sequence would only add noise.
-    let circular = reference.is_circular();
-    let coding_marks: Vec<(Span, Strand)> = reference
-        .features
-        .iter()
-        .filter(|f| ["CDS", "sig_peptide", "mat_peptide", "gene"].iter().any(|k| f.kind.eq_ignore_ascii_case(k)))
-        .map(|f| (f.span(len), f.strand))
-        .collect();
-    let orfs: Vec<Feature> = find_orfs(&reference.seq, circular, &OrfOptions { min_codons: 100, ..OrfOptions::default() })
-        .into_iter()
-        .filter(|o| coding_marks.iter().any(|(span, strand)| *strand == o.strand && span.overlaps(&o.span, len)))
-        .map(|o| {
-            let (a, b) = o.span.to_1based(len);
-            let mut f = Feature::new(format!("ORF {a}..{b}"), "CDS", Span::new(o.span.start, o.span.end), o.strand);
-            f.segments[0].translated = Some(true);
-            f
-        })
-        .collect();
+    let orfs = coding_orfs(reference);
     for d in &mut small {
         annotate(reference, &orfs, d);
     }
@@ -1570,6 +1554,78 @@ impl Alignment {
             "near match: probably a sibling construct"
         }
     }
+}
+
+/// The reference's long open reading frames that overlap a coding feature on the same strand,
+/// as features, so a difference inside a coding region whose annotation does not translate
+/// still gets a protein effect.
+fn coding_orfs(reference: &Document) -> Vec<Feature> {
+    let len = reference.len();
+    let circular = reference.is_circular();
+    let coding_marks: Vec<(Span, Strand)> = reference
+        .features
+        .iter()
+        .filter(|f| ["CDS", "sig_peptide", "mat_peptide", "gene"].iter().any(|k| f.kind.eq_ignore_ascii_case(k)))
+        .map(|f| (f.span(len), f.strand))
+        .collect();
+    find_orfs(&reference.seq, circular, &OrfOptions { min_codons: 100, ..OrfOptions::default() })
+        .into_iter()
+        .filter(|o| coding_marks.iter().any(|(span, strand)| *strand == o.strand && span.overlaps(&o.span, len)))
+        .map(|o| {
+            let (a, b) = o.span.to_1based(len);
+            let mut f = Feature::new(format!("ORF {a}..{b}"), "CDS", Span::new(o.span.start, o.span.end), o.strand);
+            f.segments[0].translated = Some(true);
+            f
+        })
+        .collect()
+}
+
+/// The features a change to `reference` touches, and its effect on each coding one, described
+/// as the differences of an alignment are. `position` is the first template base changed
+/// (0-based), `from` the template bases that go and `to` the bases that take their place. A
+/// change that both swaps and adds or removes bases is described as a substitution of the
+/// bases it swaps and an insertion or deletion of the rest.
+pub fn describe_change(reference: &Document, position: usize, from: &[u8], to: &[u8]) -> (Vec<String>, Vec<String>) {
+    let len = reference.len();
+    if len == 0 || (from.is_empty() && to.is_empty()) {
+        return (Vec::new(), Vec::new());
+    }
+    let text = |bases: &[u8]| String::from_utf8_lossy(&alphabet::upper(bases)).into_owned();
+    let blank = |kind: DiffKind, position: usize, reference: &[u8], read: &[u8]| Difference {
+        kind,
+        position: position % len,
+        reference: text(reference),
+        read: text(read),
+        features: Vec::new(),
+        effects: Vec::new(),
+        homopolymer: false,
+        columns: 0..0,
+    };
+    let common = from.len().min(to.len());
+    let mut diffs = Vec::new();
+    if common > 0 && !from[..common].eq_ignore_ascii_case(&to[..common]) {
+        diffs.push(blank(DiffKind::Substitution, position, &from[..common], &to[..common]));
+    }
+    if to.len() > common {
+        // An insertion is placed after the base before it.
+        diffs.push(blank(DiffKind::Insertion, position + common + len - 1, &[], &to[common..]));
+    }
+    if from.len() > common {
+        diffs.push(blank(DiffKind::Deletion, position + common, &from[common..], &[]));
+    }
+    let orfs = coding_orfs(reference);
+    let mut features: Vec<String> = Vec::new();
+    let mut effects = Vec::new();
+    for mut d in diffs {
+        annotate(reference, &orfs, &mut d);
+        for feature in d.features {
+            if !features.contains(&feature) {
+                features.push(feature);
+            }
+        }
+        effects.extend(d.effects);
+    }
+    (features, effects)
 }
 
 /// Fill in features, protein effects and the homopolymer flag for a difference. When no

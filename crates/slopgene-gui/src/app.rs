@@ -13,10 +13,12 @@ use slopgene_core::digest::digest;
 use slopgene_core::enzymes::EnzymeDb;
 use slopgene_core::gel::{GelOptions, Ladder, Lane, render_gel};
 use slopgene_core::io::Format;
+use slopgene_core::mutagenesis::{self, Mutagenesis, MutagenesisOptions};
+use slopgene_core::primer_design::DesignOptions;
 use slopgene_core::protocol::{CloningTemplate, OpenParams, Protocol, stored_path};
 use slopgene_core::render::{ColorMode, thousands};
 use slopgene_core::search::{Hit, find_dna, find_protein};
-use slopgene_core::translate::GeneticCode;
+use slopgene_core::translate::{GeneticCode, translate_feature};
 use slopgene_core::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +78,9 @@ pub enum Action {
     AddFeatureFromSelection,
     DeleteSelectedFeature,
     PrimerFromSelection,
+    NewFromSelection,
+    MakeProtein,
+    Mutagenesis,
     Digest,
     ExportSvg,
     ExportPng,
@@ -113,6 +118,9 @@ impl Action {
         Action::AddFeatureFromSelection,
         Action::DeleteSelectedFeature,
         Action::PrimerFromSelection,
+        Action::Mutagenesis,
+        Action::NewFromSelection,
+        Action::MakeProtein,
         Action::ReverseComplement,
         Action::SetOriginAtCursor,
         Action::ToggleTopology,
@@ -195,6 +203,9 @@ impl Action {
             Action::AddFeatureFromSelection => "Add feature from selection…",
             Action::DeleteSelectedFeature => "Delete selected feature",
             Action::PrimerFromSelection => "Save selection as primer",
+            Action::Mutagenesis => "Mutate selection… (site-directed mutagenesis primers)",
+            Action::NewFromSelection => "New file from selection",
+            Action::MakeProtein => "New protein from the selected feature",
             Action::Digest => "Restriction digest…",
             Action::ExportSvg => "Export map as SVG…",
             Action::ExportPng => "Export map as PNG…",
@@ -400,6 +411,29 @@ struct FeatureDialog {
     strand: Strand,
 }
 
+/// Site-directed mutagenesis of the selection, or an insertion at the cursor.
+struct MutagenesisDialog {
+    /// The template bases to change: empty at the cursor for an insertion.
+    span: Span,
+    /// Those bases, as typed into the field at first.
+    from: String,
+    /// The bases to put in their place.
+    to: String,
+    /// The melting temperature to aim for, as typed.
+    tm: String,
+    /// The design for the bases and temperature in `key`, or why there is none.
+    result: Option<std::result::Result<Mutagenesis, String>>,
+    key: Option<(String, String)>,
+}
+
+/// Design the primers for a change typed into the mutagenesis dialog, or say why there are none.
+fn design_mutagenesis(template: &Document, span: Span, to: &str, tm: &str) -> std::result::Result<Mutagenesis, String> {
+    let tm: f64 = tm.trim().parse().map_err(|_| format!("'{tm}' is not a temperature"))?;
+    let bases = if to.trim().is_empty() { Vec::new() } else { alphabet::clean_nucleotides(to)?.to_ascii_uppercase() };
+    let options = MutagenesisOptions { design: DesignOptions { target_tm: tm, count: 3, ..DesignOptions::default() }, ..MutagenesisOptions::default() };
+    mutagenesis::mutate(template, span, &bases, &options).map_err(|e| e.to_string())
+}
+
 /// The methylation state being chosen for the document.
 struct MethylationDialog {
     dam: bool,
@@ -452,6 +486,7 @@ pub struct SlopGeneApp {
     goto: Option<String>,
     new_sequence: Option<NewSequenceDialog>,
     feature_dialog: Option<FeatureDialog>,
+    mutagenesis_dialog: Option<MutagenesisDialog>,
     methylation_dialog: Option<MethylationDialog>,
     digest_dialog: Option<DigestDialog>,
     console: Console,
@@ -517,6 +552,7 @@ impl SlopGeneApp {
             goto: None,
             new_sequence: None,
             feature_dialog: None,
+            mutagenesis_dialog: None,
             methylation_dialog: None,
             digest_dialog: None,
             console: Console {
@@ -615,8 +651,18 @@ impl SlopGeneApp {
             || self.goto.is_some()
             || self.new_sequence.is_some()
             || self.feature_dialog.is_some()
+            || self.mutagenesis_dialog.is_some()
             || self.methylation_dialog.is_some()
             || self.confirm_close.is_some()
+    }
+
+    /// Show a document the app has just made in a new tab, unsaved.
+    fn open_new_tab(&mut self, doc: Document) {
+        let mut tab = DocTab::new(doc, None);
+        tab.dirty = true;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.front = Front::Document;
     }
 
     /// Paste clipboard text into the open document at the cursor, replacing the selection.
@@ -669,7 +715,8 @@ impl SlopGeneApp {
 
     fn open_dialog(&mut self) {
         let files = rfd::FileDialog::new()
-            .add_filter("Sequence files", &["dna", "rna", "prot", "gb", "gbk", "genbank", "fasta", "fa", "fas", "json"])
+            .add_filter("Sequence files", &["dna", "rna", "prot", "gb", "gbk", "genbank", "fasta", "fa", "fas", "json", "ab1", "scf", "fastq", "fq"])
+            .add_filter("Sequencing reads", &["ab1", "scf", "fastq", "fq"])
             .add_filter("Protocols", &["json"])
             .add_filter("All files", &["*"])
             .pick_files();
@@ -895,6 +942,55 @@ impl SlopGeneApp {
                     self.note("select a range first");
                 }
             }
+            Action::NewFromSelection => {
+                let made = self.tab().and_then(|t| t.selection.map(|sel| edit::extract(&t.doc, sel)));
+                match made {
+                    Some(Ok(mut doc)) => {
+                        doc.meta.created = Some(clock::today_iso());
+                        self.open_new_tab(doc);
+                    }
+                    Some(Err(e)) => self.note(e.to_string()),
+                    None => self.note("select a range first"),
+                }
+            }
+            Action::MakeProtein => {
+                let made = self.tab().and_then(|t| {
+                    let uid = t.selected_feature?;
+                    let feature = t.doc.features.iter().find(|f| f.uid == uid)?;
+                    Some((feature.name.clone(), t.doc.name.clone(), translate_feature(feature, &t.doc)))
+                });
+                match made {
+                    Some((name, from, protein)) if !protein.is_empty() => {
+                        let mut doc = Document {
+                            name: name.clone(),
+                            molecule: Molecule::Protein,
+                            topology: Topology::Linear,
+                            strandedness: Strandedness::Single,
+                            seq: protein,
+                            ..Document::default()
+                        };
+                        doc.meta.description = format!("Translation of {name} from {from}");
+                        doc.meta.created = Some(clock::today_iso());
+                        self.open_new_tab(doc);
+                    }
+                    Some(_) => self.note("the selected feature translates to nothing"),
+                    None => self.note("select a coding feature first"),
+                }
+            }
+            Action::Mutagenesis => {
+                let start = self.tab().filter(|t| t.doc.molecule == Molecule::Dna).map(|t| {
+                    let span = t.selection.unwrap_or(Span::new(t.cursor, t.cursor));
+                    let from = String::from_utf8_lossy(&alphabet::upper(&t.doc.subseq(span))).into_owned();
+                    (span, from, t.doc.is_circular())
+                });
+                match start {
+                    Some((span, from, true)) => {
+                        self.mutagenesis_dialog = Some(MutagenesisDialog { span, from: from.clone(), to: from, tm: "60".into(), result: None, key: None });
+                    }
+                    Some(_) => self.note("mutagenesis by whole-plasmid PCR needs a circular plasmid"),
+                    None => self.note("open a DNA file first"),
+                }
+            }
             Action::DeleteSelectedFeature => {
                 if let Some(t) = self.tab()
                     && let Some(uid) = t.selected_feature
@@ -959,7 +1055,10 @@ impl SlopGeneApp {
     fn pick_alignment_files(&mut self) {
         let picked = rfd::FileDialog::new()
             .set_title("Sequences to align")
-            .add_filter("Sequence files", &["gb", "gbk", "genbank", "fasta", "fa", "fas", "fna", "seq", "dna", "json"])
+            .add_filter(
+                "Sequencing reads and sequence files",
+                &["ab1", "scf", "fastq", "fq", "gb", "gbk", "genbank", "fasta", "fa", "fas", "fna", "seq", "dna", "json"],
+            )
             .add_filter("All files", &["*"])
             .pick_files();
         if let Some(paths) = picked {
@@ -971,13 +1070,29 @@ impl SlopGeneApp {
     fn add_alignment_files(&mut self, paths: &[PathBuf]) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let mut problems = Vec::new();
+        let mut trimmed = Vec::new();
         for path in paths {
             match io::read_path(path) {
                 Ok(docs) => {
                     for doc in docs {
                         if doc.molecule == Molecule::Dna {
                             let circular = doc.is_circular();
-                            tab.alignments.add(&tab.doc, tab.revision, doc.name, doc.seq, circular);
+                            // A trace or FASTQ read aligns by the stretch its qualities keep.
+                            let usable = doc.usable();
+                            let bases = if usable.len() < doc.len() {
+                                let (start, end) = usable.to_1based(doc.len());
+                                trimmed.push(format!(
+                                    "{}: bases {}..{} of {} kept by quality",
+                                    doc.name,
+                                    thousands(start),
+                                    thousands(end),
+                                    thousands(doc.len())
+                                ));
+                                doc.subseq(usable)
+                            } else {
+                                doc.seq
+                            };
+                            tab.alignments.add(&tab.doc, tab.revision, doc.name, bases, circular);
                         } else {
                             problems.push(format!("{} is not DNA", doc.name));
                         }
@@ -988,6 +1103,8 @@ impl SlopGeneApp {
         }
         if !problems.is_empty() {
             self.note(format!("not aligned: {}", problems.join("; ")));
+        } else if !trimmed.is_empty() {
+            self.note(trimmed.join("; "));
         }
     }
 
@@ -2211,6 +2328,98 @@ impl SlopGeneApp {
                 }
             } else if cancel || modal.should_close() {
                 self.feature_dialog = None;
+            }
+        }
+
+        // Site-directed mutagenesis of the selection: the new bases, the primers that make the
+        // change, and the mutant plasmid as a new tab.
+        if let Some(dialog) = self.mutagenesis_dialog.as_mut() {
+            let mut make = false;
+            let mut cancel = false;
+            let template = self.tabs.get(self.active).map(|t| &t.doc);
+            let modal = egui::Modal::new(egui::Id::unique("mutagenesis")).show(ctx, |ui| {
+                ui.set_width(580.0);
+                ui.heading("Site-directed mutagenesis");
+                let Some(template) = template else {
+                    cancel = true;
+                    return;
+                };
+                let len = template.len();
+                let (start, end) = dialog.span.to_1based(len);
+                let place = if dialog.span.is_empty() {
+                    format!("Insert after base {}", thousands(if start == 1 { len } else { start - 1 }))
+                } else {
+                    format!("Bases {}..{} are {}", thousands(start), thousands(end), dialog.from)
+                };
+                ui.label(place);
+                ui.horizontal(|ui| {
+                    ui.label("Change to");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.to)
+                            .font(style::mono_font(12.5))
+                            .desired_width(320.0)
+                            .hint_text("new bases, or nothing to delete"),
+                    );
+                    ui.label("Tm");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.tm).desired_width(36.0));
+                    ui.label("°C");
+                });
+                // The primers are designed anew whenever the bases or the temperature change.
+                // Bases still the template's are not a change yet, so there is nothing to design.
+                let unchanged = alphabet::clean_nucleotides(&dialog.to).map(|b| b.to_ascii_uppercase() == dialog.from.as_bytes()).unwrap_or(false);
+                let key = (dialog.to.clone(), dialog.tm.clone());
+                if dialog.key.as_ref() != Some(&key) {
+                    dialog.key = Some(key);
+                    dialog.result = if unchanged { None } else { Some(design_mutagenesis(template, dialog.span, &dialog.to, &dialog.tm)) };
+                }
+                ui.add_space(4.0);
+                if unchanged {
+                    ui.label(RichText::new("Type the new bases to see the primers that make the change.").color(palette.muted));
+                }
+                match &dialog.result {
+                    Some(Ok(m)) => {
+                        ui.label(RichText::new(m.summary()).strong());
+                        let n = m.product.primers.len();
+                        let best = &m.pairs[0];
+                        for (primer, c) in [(&m.product.primers[n - 2], &best.forward), (&m.product.primers[n - 1], &best.reverse)] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&primer.seq).font(style::mono_font(12.5)));
+                                ui.label(RichText::new(format!("{} nt anneal, Tm {:.1} °C", c.annealing().len(), c.tm)).color(palette.muted));
+                            });
+                        }
+                        let warnings: Vec<&str> =
+                            best.forward.warnings.iter().chain(&best.reverse.warnings).chain(&best.warnings).map(String::as_str).collect();
+                        if !warnings.is_empty() {
+                            ui.label(RichText::new(warnings.join("; ")).color(palette.warn));
+                        }
+                        let how = "Copy the whole plasmid by PCR with both primers, treat the product with kinase, ligase and DpnI, and transform.";
+                        ui.label(RichText::new(how).size(11.5).color(palette.muted));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).color(palette.warn));
+                    }
+                    None => {}
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let ready = matches!(dialog.result, Some(Ok(_)));
+                    if ui.add_enabled(ready, egui::Button::new("Make the mutant")).clicked() {
+                        make = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            let made = if make { dialog.result.take().and_then(|r| r.ok()) } else { None };
+            if let Some(m) = made {
+                self.mutagenesis_dialog = None;
+                let mut product = m.product;
+                product.meta.created = Some(clock::today_iso());
+                self.open_new_tab(product);
+                self.note(format!("{}: the mutant is open in a new tab with its primers", m.label));
+            } else if cancel || modal.should_close() {
+                self.mutagenesis_dialog = None;
             }
         }
 

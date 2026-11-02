@@ -18,9 +18,12 @@ pub mod files;
 pub use api::{API, ApiEntry, api_json, api_text};
 
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, Scope};
+use slopgene_core::codon::{self, CodonChoice, CodonTable, OptimizeOptions, ReverseMode};
 use slopgene_core::digest::{circularize, digest, ligate};
 use slopgene_core::enzymes::{Enzyme, EnzymeDb, Methylase, cut_counts_in, find_sites_in};
 use slopgene_core::io::{self, Format};
+use slopgene_core::mutagenesis::{self, MutagenesisOptions};
+use slopgene_core::primer_design::{Candidate, DEFAULT_TARGET_TM, DesignOptions};
 use slopgene_core::primers::{self, BindingRules, TmConditions};
 use slopgene_core::protocol::{self, Change, NewFile, Orientation, Protocol, Run};
 use slopgene_core::render::bench::{BenchOptions, render_bench};
@@ -241,6 +244,21 @@ fn register_documents(engine: &mut Engine) {
     engine.register_get("primers", |d: &mut Doc| -> Array {
         let n = d.doc.len();
         d.doc.primers.iter().map(|p| to_dyn(json::primer_to_value(p, n))).collect()
+    });
+    // A read's qualities: the stretch they keep, and the qualities themselves as FASTQ writes
+    // them. A document without qualities has neither.
+    engine.register_get("trimmed", |d: &mut Doc| -> Dynamic {
+        match d.doc.trace.as_ref().filter(|t| t.has_quality(d.doc.len())) {
+            Some(_) => {
+                let span = d.doc.usable();
+                let (a, b) = span.to_1based(d.doc.len());
+                to_dyn(serde_json::json!({ "start": a, "end": b, "length": span.len() }))
+            }
+            None => Dynamic::UNIT,
+        }
+    });
+    engine.register_get("quality", |d: &mut Doc| -> String {
+        d.doc.trace.as_ref().filter(|t| t.has_quality(d.doc.len())).map(|t| t.quality.iter().map(|&q| (q.min(93) + 33) as char).collect()).unwrap_or_default()
     });
     engine.register_fn("to_string", |d: &mut Doc| format!("Doc({}, {} bp, {})", d.doc.name, d.doc.len(), d.doc.topology.name()));
     engine.register_fn("to_debug", |d: &mut Doc| format!("Doc({}, {} bp, {})", d.doc.name, d.doc.len(), d.doc.topology.name()));
@@ -567,11 +585,220 @@ fn register_analysis(engine: &mut Engine) {
     engine.register_fn("annotate", |d: &mut Doc, library: Array| -> R<Array> { annotate_with(d, library, 95.0) });
     engine.register_fn("annotate", |d: &mut Doc, library: Array, min_identity: f64| -> R<Array> { annotate_with(d, library, min_identity) });
     engine.register_fn("align", |reference: Doc, read: Doc| -> R<Dynamic> {
-        let aln =
-            slopgene_core::align::align_read(&reference.doc, &read.doc.seq, read.doc.is_circular()).ok_or("the read does not align (no shared 15-mers)")?;
-        Ok(to_dyn(aln.to_json()))
+        // A trace or FASTQ read aligns by the stretch its qualities keep.
+        let usable = read.doc.usable();
+        let bases = read.doc.subseq(usable);
+        let aln = slopgene_core::align::align_read(&reference.doc, &bases, read.doc.is_circular()).ok_or("the read does not align (no shared 15-mers)")?;
+        let mut value = aln.to_json();
+        if bases.len() < read.doc.len() {
+            let (a, b) = usable.to_1based(read.doc.len());
+            value["read_trimmed"] = serde_json::json!({ "start": a, "end": b, "kept": bases.len(), "of": read.doc.len() });
+        }
+        Ok(to_dyn(value))
     });
     engine.register_fn("circularize", |a: Doc| -> R<Doc> { Ok(Doc { doc: core(circularize(&a.doc))?, path: None }) });
+
+    // Site-directed mutagenesis, and the codon tools.
+    engine.register_fn("mutagenesis", |d: &mut Doc, start: i64, end: i64, to: &str| -> R<Dynamic> {
+        let span = span_of(&d.doc, start, end)?;
+        mutagenesis_of(d, span, to, &Map::new())
+    });
+    engine.register_fn("mutagenesis", |d: &mut Doc, start: i64, end: i64, to: &str, options: Map| -> R<Dynamic> {
+        let span = span_of(&d.doc, start, end)?;
+        mutagenesis_of(d, span, to, &options)
+    });
+    engine.register_fn("mutagenesis_insert", |d: &mut Doc, after: i64, to: &str| -> R<Dynamic> { mutagenesis_insert(d, after, to, &Map::new()) });
+    engine.register_fn("mutagenesis_insert", |d: &mut Doc, after: i64, to: &str, options: Map| -> R<Dynamic> { mutagenesis_insert(d, after, to, &options) });
+    engine.register_fn("codon_usage", |d: &mut Doc, feature: &str, table: &str| -> R<Dynamic> { codon_usage_of(d, feature, table) });
+    engine.register_fn("optimize", |d: &mut Doc, feature: &str, table: &str| -> R<Dynamic> { optimize_feature(d, feature, table, &Map::new()) });
+    engine.register_fn("optimize", |d: &mut Doc, feature: &str, table: &str, options: Map| -> R<Dynamic> { optimize_feature(d, feature, table, &options) });
+    engine.register_fn("silent_sites", |d: &mut Doc, feature: &str, enzymes: &str| -> R<Array> { silent_sites_of(d, feature, enzymes, 2) });
+    engine.register_fn("silent_sites", |d: &mut Doc, feature: &str, enzymes: &str, max_changes: i64| -> R<Array> {
+        silent_sites_of(d, feature, enzymes, usize_of(max_changes, "max_changes")?)
+    });
+}
+
+/// A number in an options map, whether written as a float or an integer.
+fn float_option(options: &Map, key: &str) -> Option<f64> {
+    options.get(key).and_then(|v| v.as_float().ok().or_else(|| v.as_int().ok().map(|i| i as f64)))
+}
+
+fn int_option(options: &Map, key: &str) -> Option<i64> {
+    options.get(key).and_then(|v| v.as_int().ok())
+}
+
+fn bool_option(options: &Map, key: &str) -> Option<bool> {
+    options.get(key).and_then(|v| v.as_bool().ok())
+}
+
+/// Site-directed mutagenesis of a span of the document: a map with the change, the product
+/// (with the best primers in it) and every pair designed.
+fn mutagenesis_of(d: &Doc, span: Span, to: &str, options: &Map) -> R<Dynamic> {
+    let tm = float_option(options, "tm").unwrap_or(DEFAULT_TARGET_TM);
+    let count = int_option(options, "pairs").unwrap_or(3).max(1) as usize;
+    let bases = if to.trim().is_empty() { Vec::new() } else { clean(to)? };
+    let opts = MutagenesisOptions { design: DesignOptions { target_tm: tm, count, ..DesignOptions::default() }, ..MutagenesisOptions::default() };
+    let m = core(mutagenesis::mutate(&d.doc, span, &bases, &opts))?;
+    let candidate = |c: &Candidate| serde_json::json!({ "sequence": c.text(), "length": c.seq.len(), "anneals": c.annealing().len(), "tm": c.tm, "gc_percent": c.gc_percent, "warnings": c.warnings });
+    let pairs: Vec<serde_json::Value> = m
+        .pairs
+        .iter()
+        .map(|p| serde_json::json!({ "forward": candidate(&p.forward), "reverse": candidate(&p.reverse), "penalty": p.penalty, "warnings": p.warnings }))
+        .collect();
+    let n = m.product.primers.len();
+    let primer = |p: &Primer| serde_json::json!({ "name": p.name, "sequence": p.seq });
+    let mut map = Map::new();
+    map.insert("label".into(), m.label.clone().into());
+    map.insert("kind".into(), m.change.kind().name().into());
+    map.insert("features".into(), to_dyn(serde_json::json!(m.features)));
+    map.insert("effects".into(), to_dyn(serde_json::json!(m.effects)));
+    map.insert("forward".into(), to_dyn(primer(&m.product.primers[n - 2])));
+    map.insert("reverse".into(), to_dyn(primer(&m.product.primers[n - 1])));
+    map.insert("pairs".into(), to_dyn(serde_json::Value::Array(pairs)));
+    map.insert("product".into(), Dynamic::from(Doc { doc: m.product, path: None }));
+    Ok(Dynamic::from_map(map))
+}
+
+/// Mutagenesis that puts new bases after base `after` (1-based).
+fn mutagenesis_insert(d: &Doc, after: i64, to: &str, options: &Map) -> R<Dynamic> {
+    let at = usize_of(after, "after")?;
+    if at > d.doc.len() {
+        return err(format!("after must be at most {} (the last base)", d.doc.len()));
+    }
+    mutagenesis_of(d, Span::new(at, at), to, options)
+}
+
+/// The codon usage table a name picks, or an error that lists the tables.
+fn codon_table_of(name: &str) -> R<&'static CodonTable> {
+    codon::table(name).ok_or_else(|| {
+        let keys: Vec<&str> = codon::builtin().iter().map(|t| t.key.as_str()).collect();
+        format!("no codon usage table for '{name}'; the tables are {}", keys.join(", ")).into()
+    })
+}
+
+/// A feature's coding sequence read 5'->3' along its strand, with its span, whether it reads on
+/// the bottom strand, and its genetic code.
+fn coding_of(doc: &Document, name: &str) -> R<(Vec<u8>, Span, bool, &'static GeneticCode)> {
+    let (_, f) = find_feature(doc, name)?;
+    if f.segments.len() > 1 {
+        return err(format!("{} has {} segments; the codon tools work on one stretch of coding sequence", f.name, f.segments.len()));
+    }
+    let span = f.span(doc.len());
+    let reverse = f.strand == Strand::Reverse;
+    let mut bases = alphabet::upper(&span.extract(&doc.seq));
+    if reverse {
+        bases = alphabet::revcomp(&bases);
+    }
+    if !bases.len().is_multiple_of(3) {
+        return err(format!("{} is {} bases, not a whole number of codons", f.name, bases.len()));
+    }
+    let code = f.qualifier_text("transl_table").and_then(|t| t.trim().parse::<u32>().ok()).and_then(GeneticCode::get).unwrap_or_else(GeneticCode::standard);
+    Ok((bases, span, reverse, code))
+}
+
+/// How a host reads a feature's codons: CAI, GC content and the rare codons.
+fn codon_usage_of(d: &Doc, feature: &str, table: &str) -> R<Dynamic> {
+    let (bases, span, reverse, code) = coding_of(&d.doc, feature)?;
+    let host = codon_table_of(table)?;
+    let seq_len = d.doc.len();
+    let rare: Vec<serde_json::Value> = bases
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(|(ii, codon)| {
+            let index = codon::codon_index(codon)?;
+            let share = host.relative_usage(index, code);
+            (share < 0.10).then(|| {
+                let top = if reverse { span.end - 3 * (ii + 1) } else { span.start + 3 * ii };
+                serde_json::json!({
+                    "codon": ii + 1, "bases": codon::codon_name(index), "amino_acid": (code.amino_acids[index] as char).to_string(),
+                    "position": top % seq_len + 1, "relative_usage": share,
+                })
+            })
+        })
+        .collect();
+    Ok(to_dyn(serde_json::json!({
+        "codons": bases.len() / 3, "table": host.key, "organism": host.organism, "cai": codon::cai(&bases, host, code),
+        "gc_percent": codon::gc_fraction(&bases) * 100.0, "gc3_percent": codon::gc3_fraction(&bases) * 100.0, "rare_codons": rare,
+    })))
+}
+
+/// Rewrite a feature's codons for a host in place, keeping the protein, and report the change.
+fn optimize_feature(d: &mut Doc, feature: &str, table: &str, options: &Map) -> R<Dynamic> {
+    let (bases, span, reverse, code) = coding_of(&d.doc, feature)?;
+    let host = codon_table_of(table)?;
+    let avoid: Vec<String> = match options.get("avoid") {
+        Some(v) if v.is_array() => v.clone().into_array().unwrap_or_default().iter().map(|x| x.to_string()).collect(),
+        Some(v) => v.to_string().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        None => Vec::new(),
+    };
+    let defaults = OptimizeOptions::default();
+    let gc_range = match (float_option(options, "gc_low"), float_option(options, "gc_high")) {
+        (Some(low), Some(high)) => Some((low / 100.0, high / 100.0)),
+        _ => defaults.gc_range,
+    };
+    let opts = OptimizeOptions {
+        choice: if bool_option(options, "matched").unwrap_or(false) { CodonChoice::Matched } else { CodonChoice::MostFrequent },
+        seed: int_option(options, "seed").unwrap_or(1).max(0) as u64,
+        avoid_enzymes: avoid,
+        max_run: int_option(options, "max_run").map(|n| n.max(0) as usize).unwrap_or(defaults.max_run),
+        gc_range,
+        ..defaults
+    };
+    let result = core(codon::optimize(&bases, host, code, &opts))?;
+    let new_top = if reverse { alphabet::revcomp(&result.seq) } else { result.seq.clone() };
+    core(edit::replace(&mut d.doc, span, &new_top))?;
+    primers::refresh_binding_sites(&mut d.doc, &BindingRules::default());
+    Ok(to_dyn(serde_json::json!({
+        "codons": bases.len() / 3, "changed": result.changes.len(), "table": host.key, "organism": host.organism,
+        "cai_before": result.cai_before, "cai_after": result.cai_after,
+        "gc_before": result.gc_before * 100.0, "gc_after": result.gc_after * 100.0,
+        "gc3_before": result.gc3_before * 100.0, "gc3_after": result.gc3_after * 100.0,
+        "sequence": String::from_utf8_lossy(&result.seq), "unmet": result.unmet,
+    })))
+}
+
+/// The silent changes that add or remove sites of enzymes inside a feature.
+fn silent_sites_of(d: &Doc, feature: &str, spec: &str, max_changes: usize) -> R<Array> {
+    let (_, span, reverse, code) = coding_of(&d.doc, feature)?;
+    let enzymes = enzymes_from(spec)?;
+    let seq_len = d.doc.len();
+    let changes = codon::silent_site_changes(&d.doc.seq, d.doc.is_circular(), span, reverse, &enzymes, code, max_changes);
+    Ok(changes
+        .iter()
+        .map(|c| {
+            let (a, b) = c.site.to_1based(seq_len);
+            let subs: Vec<serde_json::Value> =
+                c.subs.iter().map(|s| serde_json::json!({ "position": s.pos + 1, "from": (s.from as char).to_string(), "to": (s.to as char).to_string() })).collect();
+            let codons: Vec<serde_json::Value> = c
+                .codons
+                .iter()
+                .map(|e| {
+                    serde_json::json!({ "codon": e.codon + 1, "from": String::from_utf8_lossy(&e.old), "to": String::from_utf8_lossy(&e.new), "amino_acid": (e.amino_acid as char).to_string() })
+                })
+                .collect();
+            to_dyn(serde_json::json!({
+                "enzyme": c.enzyme, "action": c.kind.name(), "site": { "start": a, "end": b, "strand": c.strand.name() },
+                "substitutions": subs, "codons": codons, "side_effects": c.side_effects(),
+            }))
+        })
+        .collect())
+}
+
+/// A coding sequence for a protein with a host's codon usage, as `reverse_translate` gives it.
+fn reverse_translate_with(protein: &str, table: &str, options: &Map) -> R<String> {
+    let residues = alphabet::clean_protein(protein).map_err(|e| -> Box<EvalAltResult> { e.into() })?;
+    let host = codon_table_of(table)?;
+    let code = GeneticCode::standard();
+    let mode = text_option(options, "mode").unwrap_or_else(|| "frequent".to_string());
+    let dna = match mode.as_str() {
+        "frequent" => codon::reverse_translate(&residues, host, code, ReverseMode::MostFrequent),
+        "weighted" => codon::reverse_translate(&residues, host, code, ReverseMode::Weighted { seed: int_option(options, "seed").unwrap_or(1).max(0) as u64 }),
+        "degenerate" => codon::degenerate_reverse_translate(&residues, code),
+        other => return err(format!("mode must be frequent, weighted or degenerate (got '{other}')")),
+    };
+    Ok(String::from_utf8_lossy(&dna).into_owned())
 }
 
 /// Add features from a library (an array of file paths or documents) to a document; returns
@@ -822,6 +1049,18 @@ fn register_utilities(engine: &mut Engine) {
         Ok(String::from_utf8_lossy(&translate(seq.as_bytes(), code, false)).into_owned())
     });
     engine.register_fn("tm", |seq: &str| -> R<f64> { Ok(primers::melting_temperature(&clean(seq)?, &TmConditions::default())) });
+    engine.register_fn("reverse_translate", |protein: &str, table: &str| -> R<String> { reverse_translate_with(protein, table, &Map::new()) });
+    engine.register_fn("reverse_translate", |protein: &str, table: &str, options: Map| -> R<String> { reverse_translate_with(protein, table, &options) });
+    engine.register_fn("codon_tables", || -> Array {
+        codon::builtin().iter().map(|t| to_dyn(serde_json::json!({ "key": t.key, "organism": t.organism, "aliases": t.aliases, "taxid": t.taxid }))).collect()
+    });
+    engine.register_fn("cai", |cds: &str, table: &str| -> R<f64> {
+        let bases = clean(cds)?;
+        if !bases.len().is_multiple_of(3) {
+            return err("the coding sequence is not a whole number of codons");
+        }
+        Ok(codon::cai(&bases, codon_table_of(table)?, GeneticCode::standard()))
+    });
     engine.register_fn("primer_report", |seq: &str| -> R<Dynamic> {
         let r = primers::analyze(&clean(seq)?, &TmConditions::default());
         Ok(to_dyn(serde_json::json!({

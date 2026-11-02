@@ -427,7 +427,7 @@ fn side_candidates(doc: &Document, region: Span, forward: bool, options: &Design
 /// Count the places besides its own where a candidate's annealing part binds the template.
 /// Primers that start in the wrong place give extra products, so more than the limit allows is
 /// a fault.
-fn check_other_sites(doc: &Document, candidate: &mut Candidate, limits: &Limits) {
+pub(crate) fn check_other_sites(doc: &Document, candidate: &mut Candidate, limits: &Limits) {
     let rules = BindingRules { min_tm: 35.0, ..BindingRules::default() };
     let sites = find_binding_sites(&doc.seq, doc.is_circular(), candidate.annealing(), &rules);
     let others = sites.iter().filter(|b| !(b.strand == candidate.strand && b.span == candidate.site)).count();

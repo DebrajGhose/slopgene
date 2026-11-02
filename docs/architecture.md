@@ -34,6 +34,7 @@ It compiles anywhere Rust does, which keeps the algorithms testable without a di
 
 `model.rs` defines a `Document`: one DNA, RNA or protein molecule with its annotations.
 It holds the name, the molecule type, the topology, the bases, the features, the primers, the end structure of a linear fragment, methylation settings and file metadata.
+A sequencing read also holds its trace (`Trace`): the quality of each base, the peaks and the signal of the four dyes, and the stretch the qualities keep.
 A feature is a list of segments, so it can be split (an intron, or a feature that runs through the origin).
 Each feature and segment keeps the SnapGene attributes SlopGene does not model, in their original order.
 
@@ -59,6 +60,8 @@ A program that reads the file at the same moment sees either the old file or the
 | `io/snapgene.rs` | SnapGene `.dna`, `.rna` and `.prot` |
 | `io/genbank.rs` | GenBank flat files, single or multi-record |
 | `io/fasta.rs` | FASTA, single or multi-record |
+| `io/fastq.rs` | FASTQ, with a quality per base |
+| `io/trace.rs` | Sanger traces: ABIF (`.ab1`) and SCF (`.scf`), read only, with the called bases, their qualities, their peaks and the signal of the four dyes |
 | `json.rs` | SlopGene document JSON (`slopgene.document/1`) |
 
 ### SnapGene fidelity
@@ -83,6 +86,7 @@ The list lives in `STALE_AFTER_SEQUENCE_EDIT` in `io/snapgene.rs`.
 Each edit moves, clips or splits the features and primers so they keep covering the same bases.
 A replacement of the same length is a point mutation and moves nothing.
 After an edit, the caller recomputes where primers bind (`primers::refresh_binding_sites`).
+An edit drops a read's trace, which described the bases as they were called.
 
 ## Algorithms
 
@@ -94,6 +98,8 @@ After an edit, the caller recomputes where primers bind (`primers::refresh_bindi
 | `primers.rs` | Melting temperatures as Primer3 computes them (SantaLucia 1998 with Primer3's salt correction and conditions), binding sites with mismatches, and Primer3's primer checks: its alignment scores for a primer pairing with itself or another primer (`self_any`, `self_end`, `pair_any`, `pair_end`) and the stability of the last five bases |
 | `primer_design.rs` | Primer design after Primer3: every length of each primer is judged by Primer3's limits and penalty weights (`Limits`, `Weights`, Primer3's defaults), pairs are ranked by the pair penalty, and when nothing passes the least faulty pair is returned with its faults as warnings. Tails for cloning (restriction sites, Golden Gate, homology) are made here too |
 | `pcr.rs` | PCR products, including 5' tails and the template's features |
+| `mutagenesis.rs` | Site-directed mutagenesis: the mutant plasmid and the back-to-back primer pairs that make a substitution, insertion or deletion by whole-plasmid PCR, judged by `primer_design`'s rules on the bases that pair with the template |
+| `codon.rs` | Codon usage tables (Kazusa counts for 13 hosts), the codon adaptation index, reverse translation, codon optimisation under run, GC and enzyme-site constraints, and the silent substitutions that add or remove a restriction site |
 | `cloning.rs` | Restriction cloning, Gibson / HiFi / In-Fusion assembly, Golden Gate |
 | `excise.rs` | The enzymes that cut nearest a marked region on each side, and what a chosen pair cuts out, checked on the vector |
 | `protocol.rs` | Cloning protocols: steps that open, digest, amplify by PCR, pick, dephosphorylate, flip and ligate, run in order with their choices and problems |
@@ -199,6 +205,7 @@ The workflow joins the Apple silicon and Intel builds with `lipo`, signs the bun
 | Unit tests in each core module | Algorithms on small constructed molecules |
 | `tests/corpus.rs` | Every SnapGene file found reads, rewrites byte for byte, and survives an edit |
 | `tests/snapgene_parity.rs` | PCR, restriction cloning and Golden Gate products match those in SnapGene's sample project |
+| `tests/traces.rs` | The SCF reads of SnapGene's sample project read, trim and align to their reference, and every trace in `SLOPGENE_TRACES` reads consistently |
 | `slopgene-script` tests | Script behaviour, and agreement of the API table, the engine and the documentation |
 | `tests/snapgene_opens.rs` | SnapGene itself reads `.dna` files SlopGene edited, created and converted (opt-in: set `SLOPGENE_SNAPGENE_EXE`) |
 

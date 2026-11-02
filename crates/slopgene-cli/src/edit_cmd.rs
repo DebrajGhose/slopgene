@@ -28,6 +28,39 @@ pub enum EditOp {
     AddPrimer { name: String, seq: String, description: Option<String> },
     RemovePrimer { name: String },
     RefreshPrimers,
+    ImportPrimers { file: String },
+}
+
+/// The primers listed in a text file: FASTA records, or one primer per line as a name and a
+/// sequence separated by a tab, a comma or spaces. Blank lines and `#` comments are skipped.
+pub fn parse_primer_list(text: &str) -> Result<Vec<Primer>> {
+    let mut primers = Vec::new();
+    if text.trim_start().starts_with('>') {
+        for doc in io::fasta::read(text)? {
+            let bases = clean_dna(&doc.seq_str())?;
+            primers.push(Primer::new(doc.name, String::from_utf8_lossy(&bases).into_owned()));
+        }
+        return Ok(primers);
+    }
+    for (ii, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // The sequence is the last field; everything before it is the name.
+        let fields: Vec<&str> = line.split(['\t', ',']).flat_map(|f| f.split_whitespace()).filter(|f| !f.is_empty()).collect();
+        let (name, seq) = match fields.as_slice() {
+            [seq] => (format!("primer{}", primers.len() + 1), *seq),
+            [name @ .., seq] => (name.join(" "), *seq),
+            [] => continue,
+        };
+        let bases = clean_dna(seq).map_err(|e| anyhow!("line {}: {e}", ii + 1))?;
+        primers.push(Primer::new(name, String::from_utf8_lossy(&bases).into_owned()));
+    }
+    if primers.is_empty() {
+        bail!("the file lists no primers");
+    }
+    Ok(primers)
 }
 
 impl EditOp {
@@ -48,6 +81,7 @@ impl EditOp {
             EditOp::AddPrimer { .. } => "add-primer",
             EditOp::RemovePrimer { .. } => "remove-primer",
             EditOp::RefreshPrimers => "refresh-primers",
+            EditOp::ImportPrimers { .. } => "import-primers",
         }
     }
 }
@@ -213,6 +247,23 @@ pub fn apply(doc: &mut Document, op: &EditOp) -> Result<String> {
             primers::refresh_binding_sites(doc, &rules);
             let sites: usize = doc.primers.iter().map(|p| p.sites.len()).sum();
             format!("recomputed binding sites ({sites} in total)")
+        }
+        EditOp::ImportPrimers { file } => {
+            let text = std::fs::read_to_string(file).map_err(|e| anyhow!("{file}: {e}"))?;
+            let new = parse_primer_list(&text)?;
+            let count = new.len();
+            // A primer the document already holds, by name and sequence, is not added twice.
+            let mut added = 0;
+            for primer in new {
+                if doc.primers.iter().any(|p| p.name.eq_ignore_ascii_case(&primer.name) && p.seq.eq_ignore_ascii_case(&primer.seq)) {
+                    continue;
+                }
+                doc.primers.push(primer);
+                added += 1;
+            }
+            primers::refresh_binding_sites(doc, &rules);
+            let binding = doc.primers.iter().rev().take(added).filter(|p| !p.sites.is_empty()).count();
+            format!("added {added} of {count} primers from {file} ({binding} bind this sequence)")
         }
     };
     Ok(message)

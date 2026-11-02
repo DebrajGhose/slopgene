@@ -20,6 +20,7 @@ pub mod gel;
 pub mod io;
 pub mod json;
 pub mod model;
+pub mod mutagenesis;
 pub mod pcr;
 pub mod primer_design;
 pub mod primers;

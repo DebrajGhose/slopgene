@@ -154,6 +154,31 @@ pub fn document_to_value(doc: &Document, include_sequence: bool) -> Value {
     obj.insert("meta".into(), Value::Object(m));
     obj.insert("features".into(), Value::Array(doc.features.iter().map(|f| feature_to_value(f, seq_len)).collect()));
     obj.insert("primers".into(), Value::Array(doc.primers.iter().map(|p| primer_to_value(p, seq_len)).collect()));
+    if let Some(trace) = &doc.trace {
+        obj.insert("trace".into(), trace_to_value(trace, seq_len, include_sequence));
+    }
+    Value::Object(obj)
+}
+
+/// JSON for a read's trace: the qualities as the text FASTQ uses (only with the sequence), their
+/// mean, and the stretch the trimming keeps. The signal itself stays out, as it is bulky and
+/// lives in the trace file.
+pub fn trace_to_value(trace: &Trace, seq_len: usize, include_quality: bool) -> Value {
+    let mut obj = Map::new();
+    if include_quality && trace.has_quality(seq_len) {
+        let text: String = trace.quality.iter().map(|&q| (q.min(93) + 33) as char).collect();
+        obj.insert("quality".into(), json!(text));
+    }
+    if trace.has_quality(seq_len) {
+        obj.insert("mean_quality".into(), json!((trace.mean_quality() * 10.0).round() / 10.0));
+    }
+    obj.insert("has_signal".into(), json!(trace.channels.iter().any(|c| !c.is_empty())));
+    if !trace.trimmed.is_empty() && trace.trimmed.end <= seq_len {
+        let (start, end) = trace.trimmed.to_1based(seq_len);
+        obj.insert("trimmed".into(), json!({ "start": start, "end": end, "length": trace.trimmed.len() }));
+    } else if trace.has_quality(seq_len) {
+        obj.insert("trimmed".into(), Value::Null);
+    }
     Value::Object(obj)
 }
 
@@ -306,6 +331,15 @@ pub fn document_from_value(value: &Value) -> Result<Document> {
                 }
             }
             doc.primers.push(primer);
+        }
+    }
+    // A read's qualities come back as a trace, trimmed again from them.
+    if let Some(quality) = value.get("trace").and_then(|t| get_str(t, "quality")) {
+        let quality: Vec<u8> = quality.bytes().map(|b| b.saturating_sub(33)).collect();
+        if quality.len() == seq_len {
+            let mut trace = Trace { quality, ..Trace::default() };
+            trace.trimmed = trace.trim(seq_len, Trace::TRIM_CUTOFF);
+            doc.trace = Some(trace);
         }
     }
     Ok(doc)
