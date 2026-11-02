@@ -324,6 +324,36 @@ enum Command {
         #[arg(long, default_value = "palette")]
         colors: String,
     },
+    /// Draw a sequencing read's chromatogram (.ab1, .scf) as SVG or PNG.
+    Chromatogram {
+        path: String,
+        #[arg(short, long)]
+        output: Option<String>,
+        #[arg(long, default_value_t = 1000.0)]
+        width: f32,
+        /// Height of each row's traces.
+        #[arg(long, default_value_t = 90.0)]
+        trace_height: f32,
+        /// Called bases in each row.
+        #[arg(long, default_value_t = 60)]
+        bases_per_row: usize,
+        /// Only these bases, e.g. 20..300 (1-based, inclusive).
+        #[arg(long)]
+        range: Option<String>,
+        /// Draw only the bases that quality trimming keeps.
+        #[arg(long)]
+        trimmed: bool,
+        #[arg(long)]
+        dark: bool,
+        /// Pixel density for PNG output.
+        #[arg(long, default_value_t = 2.0)]
+        scale: f32,
+        #[arg(long, default_value_t = 11.0)]
+        font_size: f32,
+        /// Leave the quality bars out.
+        #[arg(long)]
+        no_quality: bool,
+    },
     /// Run a Rhai script (see `slopgene run --api` and docs/scripting.md).
     Run {
         /// The script file.
@@ -769,7 +799,8 @@ enum ProtocolCommand {
     },
     /// Copy a map's part out by PCR instead of cutting it out: a PCR step goes between the map
     /// and its cut, with the cut's enzymes on the primers' tails, and the cut then trims the
-    /// tails. The file is changed and run.
+    /// tails. On a vector's lane the PCR copies the rest of the plasmid round the part the
+    /// insert replaces, which is the backbone. The file is changed and run.
     CopyOut {
         /// The protocol file (.json).
         path: String,
@@ -1011,6 +1042,21 @@ fn run(command: Command) -> anyhow::Result<Output> {
         }
         Command::Render { path, output, width, height, enzymes, dark, scale, font_size, linear, colors } => {
             render_cmd::run(&path, output.as_deref(), width, height, &enzymes, dark, scale, font_size, linear, &colors)
+        }
+        Command::Chromatogram { path, output, width, trace_height, bases_per_row, range, trimmed, dark, scale, font_size, no_quality } => {
+            render_cmd::chromatogram(&render_cmd::ChromatogramPlan {
+                path: &path,
+                output: output.as_deref(),
+                width,
+                trace_height,
+                bases_per_row,
+                range: range.as_deref(),
+                trimmed,
+                dark,
+                scale,
+                font_size,
+                quality: !no_quality,
+            })
         }
         Command::Guide => Ok(Output::new(serde_json::json!({ "guide": GUIDE }), GUIDE)),
         Command::Update { install } => update_cmd::update(install),

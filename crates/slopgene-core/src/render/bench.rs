@@ -682,12 +682,13 @@ pub fn card_text(protocol: &Protocol, run: &Run, board: &Board, card: usize) -> 
         Kind::Copy => {
             let Some(Action::Amplify(params)) = c.step.map(|s| &protocol.steps[s].action) else { return CardText::default() };
             let object = match params.region.as_deref() {
+                Some(_) if params.backbone => "backbone by PCR".to_string(),
                 Some(part) => format!("{part} by PCR"),
                 None => "by PCR".to_string(),
             };
             let tails = params.enzymes();
             let (line, tone) = match status {
-                Some(Status::NeedsChoice) => ("Mark the part to copy".into(), Tone::Warn),
+                Some(Status::NeedsChoice) => (if params.backbone { "Mark the part to leave out" } else { "Mark the part to copy" }.into(), Tone::Warn),
                 Some(Status::Done) => {
                     let size = result.and_then(|r| r.outputs.first()).map(|p| format!("{} bp product", thousands(p.doc.len()))).unwrap_or_default();
                     match tails.as_slice() {

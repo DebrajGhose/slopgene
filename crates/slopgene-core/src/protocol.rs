@@ -234,10 +234,16 @@ pub struct DigestParams {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AmplifyParams {
-    /// The part of the molecule to copy: a feature's name, or a 1-based range such as
-    /// "389..1108". The primers anneal at its two ends.
+    /// The part of the molecule the PCR is about: a feature's name, or a 1-based range such as
+    /// "389..1108". The primers anneal at its two ends and copy it, or with `backbone` set they
+    /// point away from it and copy the rest of the map instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+    /// Copy the rest of the map instead of the part: the circle from the part's end round to its
+    /// start, as the backbone an insert takes the part's place in. The primers anneal at the
+    /// part's two ends and point away from it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub backbone: bool,
     /// The enzymes whose sites the primers carry on their 5' tails, so the product can be cut to
     /// fit a vector: one for the forward primer and one for the reverse primer. A primer without
     /// one has no tail.
@@ -541,7 +547,7 @@ impl Protocol {
         let mut params = AmplifyParams { region: part.clone(), ..AmplifyParams::default() };
         // Two primers carry two tails, so a longer list is cut to its first two enzymes.
         let _ = params.set_enzymes(&enzymes[..enzymes.len().min(2)]);
-        let (around, pick) = pcr_lane_criteria(part.as_deref());
+        let (around, pick) = pcr_lane_criteria(part.as_deref(), false);
         self.steps.push(new_step(source, &[], Action::Open(open), ""));
         self.steps.push(new_step(copy, &[source], Action::Amplify(params.clone()), ""));
         self.steps.push(new_step(cut, &[copy], Action::Digest(DigestParams { enzymes: params.enzymes(), around }), TRIM_NOTE));
@@ -836,9 +842,6 @@ impl Protocol {
             Some(Action::Amplify(a)) => (Some(id.to_string()), self.digest_after(id).map(str::to_string), a.enzymes()),
             _ => return Err(Error::Invalid(format!("{id} is neither a cut nor a PCR"))),
         };
-        if amplify.is_some() && enzymes.len() > 2 {
-            return Err(Error::Invalid(format!("two primers have two tails, so {} enzymes are too many", enzymes.len())));
-        }
         let mut digests: Vec<String> = digest.into_iter().collect();
         let mut amplifies: Vec<String> = amplify.into_iter().collect();
         for step in &self.steps {
@@ -848,6 +851,11 @@ impl Protocol {
             match &step.action {
                 Action::Digest(other) if follow && same_names(&other.enzymes, &old) && part_role(self, &step.id) != Some(PartRole::Keep) => {
                     digests.push(step.id.clone());
+                    // A digest that trims a PCR's tails shares its enzymes with that PCR, so the
+                    // PCR follows with it. Without this the two drift apart and the join fails.
+                    if let Some(copy) = self.amplify_before(&step.id) {
+                        amplifies.push(copy.to_string());
+                    }
                 }
                 Action::Amplify(other) if !follow && same_names(&other.enzymes(), &old) => {
                     amplifies.push(step.id.clone());
@@ -857,6 +865,12 @@ impl Protocol {
                 }
                 _ => {}
             }
+        }
+        // Every PCR that is about to take these enzymes, checked before anything changes: two
+        // primers carry two tails, and a list too long must leave the protocol as it was rather
+        // than stop part way through it.
+        if !amplifies.is_empty() && enzymes.len() > 2 {
+            return Err(Error::Invalid(format!("two primers have two tails, so {} enzymes are too many", enzymes.len())));
         }
         let ends = (1..=2).contains(&enzymes.len()).then(|| enzymes.join("/"));
         for step in &mut self.steps {
@@ -910,13 +924,54 @@ impl Protocol {
         self.steps.iter().find(|s| matches!(s.action, Action::Digest(_)) && s.inputs.first().is_some_and(|r| split_reference(r).0 == id)).map(|s| s.id.as_str())
     }
 
+    /// Whether digest `cut` gives a join its backbone: it takes a part out of its map for the
+    /// insert to replace, or it names no part and the join's first input is a pick of its pieces
+    /// (or a treatment of that pick). A PCR in such a cut's place copies the rest of the map
+    /// round the part, not the part.
+    pub fn backbone_lane(&self, cut: &str) -> bool {
+        match part_role(self, cut) {
+            Some(PartRole::Replace) => true,
+            Some(PartRole::Keep) => false,
+            None => self.gives_backbone(cut),
+        }
+    }
+
+    /// The join that step `step`'s output reaches, and which of the join's inputs it arrives as.
+    /// A piece may be treated on the way (dephosphorylated, turned round), so the step's whole
+    /// lineage is followed forward to the first ligation that takes any of it.
+    ///
+    /// The first input of a join is its backbone, by the convention the whole protocol follows,
+    /// so a step that arrives as input 0 is on the vector's side of the cloning.
+    pub fn join_of(&self, step: usize) -> Option<(usize, usize)> {
+        let mut lineage: Vec<&str> = vec![self.steps.get(step)?.id.as_str()];
+        for (ii, later) in self.steps.iter().enumerate().skip(step + 1) {
+            let Some(position) = later.inputs.iter().position(|r| lineage.contains(&split_reference(r).0)) else { continue };
+            if matches!(later.action, Action::Ligate(_)) {
+                return Some((ii, position));
+            }
+            lineage.push(&later.id);
+        }
+        None
+    }
+
+    /// Whether a pick of digest `cut`'s pieces reaches a join as its first input, which is the
+    /// input a join takes its backbone from.
+    fn gives_backbone(&self, cut: &str) -> bool {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.action, Action::Pick(_)) && s.inputs.iter().any(|r| split_reference(r).0 == cut))
+            .any(|(index, _)| self.join_of(index).is_some_and(|(_, slot)| slot == 0))
+    }
+
     /// Name the part PCR step `id` copies: a feature's name or a 1-based range, or none. The
     /// primers are designed anew for it. The cut of the product is about it when it is a
     /// feature, which the product carries, and the pick keeps that feature's piece, or else the
     /// largest piece, which the piece between the tails always is.
     fn set_region(&mut self, id: &str, part: Option<String>) -> Result<()> {
         let digest = self.digest_after(id).map(str::to_string);
-        let (around, pick) = pcr_lane_criteria(part.as_deref());
+        let backbone = matches!(self.step(id).map(|s| &s.action), Some(Action::Amplify(p)) if p.backbone);
+        let (around, pick) = pcr_lane_criteria(part.as_deref(), backbone);
         for step in &mut self.steps {
             if step.id == id
                 && let Action::Amplify(params) = &mut step.action
@@ -987,11 +1042,11 @@ impl Protocol {
         if self.amplify_before(&cut).is_some() {
             return Err(Error::Invalid(format!("{cut} already cuts a PCR product")));
         }
-        if part_role(self, &cut) == Some(PartRole::Replace) {
-            return Err(Error::Invalid(format!("{cut} takes a part out of {open} for an insert to replace, so there is no part to copy")));
-        }
         let Some(Action::Digest(params)) = self.step(&cut).map(|s| s.action.clone()) else { unreachable!("lane_cut finds a digest") };
-        let mut amplify = AmplifyParams { region: params.around.clone(), ..AmplifyParams::default() };
+        // A cut that takes a part out for an insert to replace leaves the backbone, so the PCR in
+        // its place copies the rest of the map round the part.
+        let backbone = self.backbone_lane(&cut);
+        let mut amplify = AmplifyParams { region: params.around.clone(), backbone, ..AmplifyParams::default() };
         amplify
             .set_enzymes(&params.enzymes)
             .map_err(|_| Error::Invalid(format!("{cut} has {} enzymes, and two primers carry two tails", params.enzymes.len())))?;
@@ -999,7 +1054,7 @@ impl Protocol {
         let at = self.steps.iter().position(|s| s.id == cut).unwrap_or(self.steps.len());
         self.steps.insert(at, new_step(&copy, &[&open], Action::Amplify(amplify), ""));
         // The cut now trims the product's tails, and the picks keep the copy's piece.
-        let (around, pick) = pcr_lane_criteria(params.around.as_deref());
+        let (around, pick) = pcr_lane_criteria(params.around.as_deref(), backbone);
         for step in &mut self.steps {
             if step.id == cut {
                 step.inputs = vec![copy.clone()];
@@ -1034,6 +1089,8 @@ impl Protocol {
         let enzymes = params.enzymes();
         let mut pick = PickParams::default();
         match &params.region {
+            // A backbone PCR's lane keeps the backbone, the largest piece of the cut.
+            _ if params.backbone => pick.largest = true,
             Some(p) if is_range(p) => pick.holds = Some(p.clone()),
             Some(p) => pick.contains = Some(p.clone()),
             None => pick.ends = (1..=2).contains(&enzymes.len()).then(|| enzymes.join("/")),
@@ -1280,9 +1337,9 @@ const TRIM_NOTE: &str = "The cut trims the primers' tails, so the piece has stic
 /// feature, which the product carries, and the pick keeps that feature's piece. A range names
 /// bases of the template, which lie elsewhere on the product, so the pick keeps the largest
 /// piece instead, which the piece between the tails always is.
-fn pcr_lane_criteria(part: Option<&str>) -> (Option<String>, PickParams) {
+fn pcr_lane_criteria(part: Option<&str>, backbone: bool) -> (Option<String>, PickParams) {
     match part {
-        Some(part) if !is_range(part) => (Some(part.to_string()), PickParams { contains: Some(part.to_string()), ..PickParams::default() }),
+        Some(part) if !backbone && !is_range(part) => (Some(part.to_string()), PickParams { contains: Some(part.to_string()), ..PickParams::default() }),
         _ => (None, PickParams { largest: true, ..PickParams::default() }),
     }
 }
@@ -1525,7 +1582,17 @@ impl Protocol {
             Change::CopyOut { step } => {
                 let (open, cut) = self.lane_cut(step)?;
                 let copy = self.copy_out(step)?;
-                Ok(format!("{copy} copies the part out of {open} by PCR, and {cut} trims its tails"))
+                let backbone = self.backbone_lane(&cut);
+                let what = if backbone { "the rest of the map round the part" } else { "the part" };
+                // A lane whose cut named no part leaves the PCR with nothing to measure from,
+                // so the message says what it still needs rather than leaving it to be found.
+                let marked = matches!(self.step(&copy).map(|s| &s.action), Some(Action::Amplify(p)) if p.region.is_some());
+                let waiting = match (marked, backbone) {
+                    (true, _) => String::new(),
+                    (false, true) => format!("; {copy} waits for the part to leave out"),
+                    (false, false) => format!("; {copy} waits for the part to copy"),
+                };
+                Ok(format!("{copy} copies {what} out of {open} by PCR, and {cut} trims its tails{waiting}"))
             }
             Change::CutOut { step } => {
                 let (open, _) = self.lane_cut(step)?;
@@ -1955,8 +2022,12 @@ pub struct Findings {
     pub cuts: Vec<(String, usize)>,
     /// A digest's enzymes that did not cut.
     pub non_cutters: Vec<String>,
-    /// A digest's part (its `around`) as found on the molecule it cut.
+    /// A digest's part (its `around`) as found on the molecule it cut, or for a PCR the stretch
+    /// its primers copy.
     pub region: Option<Span>,
+    /// A PCR's part as it was marked. It is `region` for a plain PCR, and the part left out for
+    /// a backbone PCR, whose primers copy the rest of the map.
+    pub marked: Option<Span>,
     /// The piece of a digest that holds all of its part, 0-based among its outputs.
     pub holder: Option<usize>,
     /// The fragment a pick chose, 0-based among its input molecules.
@@ -1976,6 +2047,9 @@ pub struct Findings {
     pub tails: [usize; 2],
     /// The primer pairs a PCR designed, best first and the first in use, while no pair is kept.
     pub primer_pairs: Vec<PrimerChoice>,
+    /// The enzyme whose site went on each of a PCR's tails, forward primer first, as the run
+    /// placed them (see `place_tails`).
+    pub tail_enzymes: [Option<String>; 2],
 }
 
 /// The run of one step.
@@ -2271,27 +2345,64 @@ fn run_amplify(input: &Piece, params: &AmplifyParams, step_id: &str, db: &Enzyme
         result.notes.push("mark the part to copy".into());
         return Ok(());
     };
-    let region =
+    let marked =
         locate(template, part).map_err(|e| Issue::new("amplify.no_part", e.to_string()).fix("name a feature of the map, or a range such as 389..1108"))?;
+    // A backbone PCR copies the rest of the circle, from the part's end round to its start.
+    let region = if params.backbone {
+        if !template.is_circular() {
+            return Err(Issue::new("amplify.not_circular", format!("{} is linear, so there is no circle to copy round {part}", template.name))
+                .fix("copy a part of the map instead, or start from a circular map"));
+        }
+        let Some(rest) = crate::render::bench::complement(marked, len, true).into_iter().next() else {
+            return Err(Issue::new("amplify.no_backbone", format!("{part} is the whole of {}, so nothing is left to copy", template.name)));
+        };
+        rest
+    } else {
+        marked
+    };
     result.findings.region = Some(region);
+    // The part as it was marked, which a backbone PCR leaves out rather than copies. Reports
+    // name this, so they say the part the step names and not its complement.
+    result.findings.marked = Some(marked);
+    // What the primers copy, in words: the part, or the rest of the map round it.
+    let copied = if params.backbone { format!("the rest of {}", template.name) } else { part.to_string() };
     // The tails: each enzyme's site with spare bases before it, so the enzyme can cut near the
     // end of the product. An enzyme that also cuts inside the part would cut the product there.
     let bases = region.extract(&template.seq);
+    // Which enzyme goes on which primer. A backbone PCR's forward primer sits just after the
+    // part and its reverse primer just before it, so its two tails are placed by where their
+    // enzymes cut and not by the order they were listed in: a list reads [before, after] when
+    // the cuts were picked on a map and in any order when they were typed, and the wrong way
+    // round would put each site on the wrong end of the product, so the insert would go in
+    // backwards.
+    let named = [params.forward_enzyme.clone(), params.reverse_enzyme.clone()];
+    let placed = if params.backbone { place_tails(template, marked, &named, db) } else { named.clone() };
+    if placed != named {
+        let on = |ii: usize| placed[ii].clone().unwrap_or_default();
+        result.notes.push(format!("the tails go where they cut: {} on the forward primer, after {part}, and {} on the reverse primer", on(0), on(1)));
+    }
+    result.findings.tail_enzymes = placed.clone();
     let mut tails: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
-    for (ii, name) in [&params.forward_enzyme, &params.reverse_enzyme].into_iter().enumerate() {
+    for (ii, name) in placed.iter().enumerate() {
         let Some(name) = name else { continue };
         let found = db.resolve(&[name]).map_err(|e| Issue::new("amplify.unknown_enzyme", e.to_string()))?;
         let Some(enzyme) = found.into_iter().next() else { continue };
         tails[ii] = site_tail(enzyme, SITE_PADDING.len());
-        if !find_sites(&bases, false, &[enzyme]).is_empty() {
+        if splits_copy(&bases, enzyme, params.backbone) {
             result.warnings.push(
-                Issue::new("amplify.cuts_part", format!("{} cuts inside {part}, so cutting the product would split {part}", enzyme.name))
+                Issue::new("amplify.cuts_part", format!("{} cuts inside {copied}, so cutting the product would split {copied}", enzyme.name))
                     .fix("put another enzyme's site on that primer"),
             );
         }
     }
     // The primers: the pair kept, or the best of a new design, named for the part.
-    let stem: String = if is_range(part) { step_id.to_string() } else { part.replace(' ', "_") };
+    let stem: String = if params.backbone {
+        format!("{}_backbone", template.name.replace(' ', "_"))
+    } else if is_range(part) {
+        step_id.to_string()
+    } else {
+        part.replace(' ', "_")
+    };
     let (forward, reverse) = match (&params.forward_primer, &params.reverse_primer) {
         (Some(f), Some(r)) => (f.clone(), r.clone()),
         _ => {
@@ -2328,7 +2439,7 @@ fn run_amplify(input: &Piece, params: &AmplifyParams, step_id: &str, db: &Enzyme
         .map_err(|e| Issue::new("amplify.no_product", e.to_string()).fix("design the primers anew, or check them against the part"))?;
     if !made.template_span.contains_span(&region, len) {
         let (a, b) = made.template_span.to_1based(len);
-        let message = format!("the primers copy bases {a}..{b}, which do not hold all of {part}");
+        let message = format!("the primers copy bases {a}..{b}, which do not hold all of {copied}");
         return Err(Issue::new("amplify.stale", message).fix("design the primers anew for the part"));
     }
     if made.alternatives > 0 {
@@ -2339,7 +2450,7 @@ fn run_amplify(input: &Piece, params: &AmplifyParams, step_id: &str, db: &Enzyme
         );
     }
     let mut product = made.doc;
-    product.name = format!("{part} PCR product");
+    product.name = if params.backbone { format!("{} backbone PCR product", template.name) } else { format!("{part} PCR product") };
     product.ends.left_modification = Some(UNMODIFIED.into());
     product.ends.right_modification = Some(UNMODIFIED.into());
     // The tails on the product: the tails designed, which a designed primer starts with, or for
@@ -2797,6 +2908,72 @@ pub struct Story {
     pub details: Vec<String>,
 }
 
+/// Put a backbone PCR's two tail enzymes on the primers that meet them: the one cutting after
+/// the part on the forward primer, which anneals just after the part and points away from it,
+/// and the one cutting before the part on the reverse primer.
+///
+/// Each enzyme is placed by its nearest cut to each end of the part, counting cuts inside the
+/// part as well, since a site the insert replaces still says which end of the backbone that
+/// enzyme makes. The names are left as they were when there are not two of them, when they name
+/// one enzyme, when either does not cut the map, and when the two ways round come out level.
+fn place_tails(template: &Document, part: Span, named: &[Option<String>; 2], db: &EnzymeDb) -> [Option<String>; 2] {
+    let names: Vec<String> = named.iter().flatten().cloned().collect();
+    let len = template.len();
+    if names.len() != 2 || names[0].eq_ignore_ascii_case(&names[1]) || len == 0 {
+        return named.clone();
+    }
+    let part = part.normalize(len);
+    // How far apart two positions lie on the circle, the short way round.
+    let gap = |a: usize, b: usize| {
+        let d = (a % len + len - b % len) % len;
+        d.min(len - d)
+    };
+    // The nearest cut of one enzyme to a position, wherever that cut lies. A cut inside the part
+    // counts too: when both sites sit in the stretch the insert replaces, they are still what
+    // the backbone's two ends have to match.
+    let nearest = |name: &str, to: usize| -> Option<usize> {
+        let found = db.resolve(std::slice::from_ref(&name.to_string())).ok()?;
+        let enzyme = found.first()?;
+        find_sites_in(template, &[*enzyme]).iter().flat_map(|s| s.cuts.iter()).map(|c| gap(c.pos, to)).min()
+    };
+    let (Some(first_to_end), Some(first_to_start)) = (nearest(&names[0], part.end), nearest(&names[0], part.start)) else { return named.clone() };
+    let (Some(other_to_end), Some(other_to_start)) = (nearest(&names[1], part.end), nearest(&names[1], part.start)) else { return named.clone() };
+    // The forward primer sits at the part's end, the reverse primer at its start, so each
+    // enzyme goes on the primer whose end of the part it cuts nearer. Of the two ways round,
+    // the one whose cuts lie nearer their own primer wins.
+    let as_named = first_to_end + other_to_start;
+    let swapped = other_to_end + first_to_start;
+    if swapped < as_named { [Some(names[1].clone()), Some(names[0].clone())] } else { named.clone() }
+}
+
+/// Whether cutting what a PCR copies with `enzyme` would destroy it.
+///
+/// A plain PCR copies the part itself, so any site inside the part splits it in two. A backbone
+/// PCR copies the rest of the map, where the sites beside the part are the very ones its
+/// trimming cut uses, so cutting there only takes the ends off. It is a problem there only when
+/// no piece is left holding most of the backbone.
+pub fn splits_copy(bases: &[u8], enzyme: &crate::enzymes::Enzyme, backbone: bool) -> bool {
+    let sites = find_sites(bases, false, &[enzyme]);
+    if sites.is_empty() {
+        return false;
+    }
+    if !backbone {
+        return true;
+    }
+    // One cut inside a backbone is the flank the trim is there to use: cutting the product
+    // takes the stretch between the part and that site off the end, which is what cutting the
+    // map itself would have done. Two or more leave the trim no single answer, and whichever
+    // piece the pick keeps, a stretch of the backbone has gone with the rest.
+    sites.iter().flat_map(|s| s.cuts.iter()).count() > 1
+}
+
+/// What the part a PCR marks is, in the words a person reads. A plain PCR copies the part it
+/// marks; a backbone PCR copies the rest of the map and leaves the marked part out, for the
+/// insert to take its place.
+pub fn marked_words(backbone: bool) -> &'static str {
+    if backbone { "the part to leave out" } else { "the part to copy" }
+}
+
 /// Items as people list them: "A", "A and B", "A, B and C".
 pub fn and_list(items: &[String]) -> String {
     match items {
@@ -2818,9 +2995,16 @@ pub enum PartRole {
 /// digest names no part or nothing picks from it.
 pub fn part_role(protocol: &Protocol, id: &str) -> Option<PartRole> {
     // A PCR copies its part to keep it, and the cut of its product frees the copy.
+    // A backbone PCR copies the rest of the map instead, for an insert to take the part's place.
+    let role_of = |p: &AmplifyParams| if p.backbone { PartRole::Replace } else { PartRole::Keep };
     let params = match &protocol.step(id)?.action {
-        Action::Amplify(_) => return Some(PartRole::Keep),
-        Action::Digest(_) if protocol.amplify_before(id).is_some() => return Some(PartRole::Keep),
+        Action::Amplify(p) => return Some(role_of(p)),
+        Action::Digest(_) if protocol.amplify_before(id).is_some() => {
+            return match protocol.amplify_before(id).and_then(|copy| protocol.step(copy)).map(|s| &s.action) {
+                Some(Action::Amplify(p)) => Some(role_of(p)),
+                _ => Some(PartRole::Keep),
+            };
+        }
         Action::Digest(params) => params,
         _ => return None,
     };
@@ -2945,12 +3129,17 @@ pub fn story(protocol: &Protocol, run: &Run, index: usize) -> Story {
             }
         }
         Action::Amplify(params) => match params.region.as_deref() {
+            None if params.backbone => {
+                story.headline = format!("Copy the rest of {input} by PCR: mark the part to leave out");
+                story.details.push("Drag across the map or click a feature to mark the part the insert replaces. Primers are then designed round it.".into());
+            }
             None => {
                 story.headline = format!("Copy a part of {input} by PCR: mark the part");
                 story.details.push("Drag across the map or click a feature to mark the part to copy. Primers are then designed for it.".into());
             }
             Some(part) => {
-                story.headline = format!("Copy {part} out of {input} by PCR");
+                story.headline =
+                    if params.backbone { format!("Copy the rest of {input} by PCR, leaving {part} out") } else { format!("Copy {part} out of {input} by PCR") };
                 let ends = match (params.forward_enzyme.as_deref(), params.reverse_enzyme.as_deref()) {
                     (None, None) => "They carry no enzyme site, so the product has blunt ends.".to_string(),
                     (Some(f), Some(r)) if f.eq_ignore_ascii_case(r) => {
@@ -2964,7 +3153,11 @@ pub fn story(protocol: &Protocol, run: &Run, index: usize) -> Story {
                     (Some(f), None) => format!("The forward primer's 5' tail holds the {f} site, and the reverse primer has no tail."),
                     (None, Some(r)) => format!("The reverse primer's 5' tail holds the {r} site, and the forward primer has no tail."),
                 };
-                story.details.push(format!("The primers anneal at the two ends of {part} and copy it. {ends}"));
+                story.details.push(if params.backbone {
+                    format!("The primers anneal at the two ends of {part} and point away from it, so they copy the rest of the map: the backbone the insert goes into. {ends}")
+                } else {
+                    format!("The primers anneal at the two ends of {part} and copy it. {ends}")
+                });
                 if let Some(tm) = params.target_tm {
                     story.details.push(format!("Their design aims at a melting temperature of {tm:.1} °C for the part that anneals."));
                 }
@@ -3145,8 +3338,9 @@ impl Run {
                     "outputs": r.outputs.iter().map(molecule_json).collect::<Vec<_>>(),
                     "notes": r.notes,
                 });
-                // A digest's part, as 1-based bases of the molecule it cut, and the piece that holds it.
-                if let (Some(region), Some(input)) = (r.findings.region, r.inputs.first()) {
+                // A digest's part, as 1-based bases of the molecule it cut, and the piece that
+                // holds it. A PCR names the part it marked, which a backbone PCR leaves out.
+                if let (Some(region), Some(input)) = (r.findings.marked.or(r.findings.region), r.inputs.first()) {
                     let (start, end) = region.to_1based(input.doc.len());
                     value["part"] = json!({ "start": start, "end": end, "fragment": r.findings.holder.map(|h| h + 1) });
                 }
@@ -3384,6 +3578,193 @@ mod tests {
             ],
             ..Protocol::default()
         }
+    }
+
+    #[test]
+    fn a_vector_lane_copies_its_backbone_by_pcr() {
+        // The vector's cut takes bases 1001..1100 out for the insert to replace. Copying that
+        // lane by PCR copies the rest of the vector round them instead: the backbone.
+        let mut replaced = template();
+        replaced.replace = Some("1001..1100".into());
+        let mut protocol = Protocol::restriction_cloning(&replaced);
+        assert!(protocol.backbone_lane("cut_vector"));
+        assert!(!protocol.backbone_lane("cut_donor"));
+        let copy = protocol.copy_out("cut_vector").unwrap();
+        let Some(Action::Amplify(params)) = protocol.step(&copy).map(|s| &s.action) else { panic!("{copy} is a PCR") };
+        assert_eq!((params.backbone, params.region.as_deref(), params.enzymes()), (true, Some("1001..1100"), names(&["EcoRI", "BglII"])));
+        assert_eq!(part_role(&protocol, &copy), Some(PartRole::Replace));
+        assert_eq!(part_role(&protocol, "cut_vector"), Some(PartRole::Replace));
+        let json = serde_json::to_value(&protocol).unwrap();
+        assert_eq!(json["steps"][1]["params"]["backbone"], true, "{json}");
+        let ran = run(&protocol, &maps(), EnzymeDb::builtin());
+        for step in &ran.steps {
+            assert_eq!(step.status, Status::Done, "{}: {:?}", step.id, step.error);
+        }
+        // The product copies the 2,900 bases round the part, with a tail at each end, and the
+        // primers point away from the part.
+        let copied = ran.step(&copy).unwrap();
+        let made = &copied.outputs[0];
+        assert_eq!(copied.findings.region, Some(Span::new(1100, 4000)));
+        assert_eq!(made.doc.name, "vector backbone PCR product");
+        let tails = copied.findings.tails;
+        assert!(tails[0] > 0 && tails[1] > 0, "{tails:?}");
+        assert_eq!(made.doc.len(), 2900 + tails[0] + tails[1]);
+        assert!(copied.findings.primers.iter().all(|p| p.name.starts_with("vector_backbone_")), "{:?}", copied.findings.primers);
+        let index = protocol.steps.iter().position(|s| s.id == copy).unwrap();
+        assert_eq!(story(&protocol, &ran, index).headline, "Copy the rest of vector by PCR, leaving 1001..1100 out");
+        // The join closes the circle with geneX in the part's place.
+        let product = &ran.step("product").unwrap().outputs[0];
+        assert!(product.doc.is_circular());
+        assert!(product.doc.features.iter().any(|f| f.name == "geneX"), "the insert's feature comes along");
+        let insert = &ran.step("insert").unwrap().outputs[0];
+        let backbone = &ran.step("backbone").unwrap().outputs[0];
+        assert_eq!(product.doc.len(), backbone.doc.len() + insert.doc.len() - 8);
+        // Back to cutting: the cut is about the part again, and the pick keeps the largest piece.
+        let cut = protocol.cut_out(&copy).unwrap();
+        assert_eq!(cut, "cut_vector");
+        assert!(protocol.step(&copy).is_none());
+        let Some(Action::Digest(d)) = protocol.step("cut_vector").map(|s| &s.action) else { panic!("cut_vector is a digest") };
+        assert_eq!((d.around.as_deref(), d.enzymes.clone()), (Some("1001..1100"), names(&["EcoRI", "BglII"])));
+        let Some(Action::Pick(p)) = protocol.step("backbone").map(|s| &s.action) else { panic!("backbone is a pick") };
+        assert!(p.largest);
+        assert_eq!(part_role(&protocol, "cut_vector"), Some(PartRole::Replace));
+        // A vector lane with no part named is a backbone lane too, by the join it feeds, and its
+        // PCR waits for the part to leave out.
+        let mut bare = Protocol::restriction_cloning(&template());
+        assert!(bare.backbone_lane("cut_vector"));
+        let copy = bare.copy_out("vector").unwrap();
+        let ran = run(&bare, &maps(), EnzymeDb::builtin());
+        let waiting = ran.step(&copy).unwrap();
+        assert_eq!(waiting.status, Status::NeedsChoice);
+        let index = bare.steps.iter().position(|s| s.id == copy).unwrap();
+        assert_eq!(story(&bare, &ran, index).headline, "Copy the rest of vector by PCR: mark the part to leave out");
+        // A linear map has no circle to copy round.
+        let mut linear = maps();
+        linear.0.get_mut("vector.dna").unwrap().topology = Topology::Linear;
+        bare.set_part(&copy, Some("1001..1100".into())).unwrap();
+        let ran = run(&bare, &linear, EnzymeDb::builtin());
+        assert_eq!(ran.step(&copy).unwrap().error.as_ref().map(|e| e.code), Some("amplify.not_circular"));
+    }
+
+    #[test]
+    fn a_backbone_pcr_puts_each_tail_on_the_primer_that_meets_it() {
+        // A vector whose two sites both lie inside the stretch the insert replaces. Cutting it
+        // and copying its backbone by PCR have to give the insert the same way round, whichever
+        // order the enzymes were named in.
+        let mut donor = clean(1000, 1);
+        donor[200..206].copy_from_slice(b"GAATTC");
+        donor[700..706].copy_from_slice(b"GGATCC");
+        let mut donor = Document::new_dna("donor", donor, Topology::Circular);
+        donor.features.push(Feature::new("geneX", "CDS", Span::new(300, 600), Strand::Forward));
+        let mut vector = clean(3000, 2);
+        vector[1000..1006].copy_from_slice(b"GAATTC");
+        vector[1090..1096].copy_from_slice(b"GGATCC");
+        let vector = Document::new_dna("vector", vector, Topology::Circular);
+        let maps = Memory(HashMap::from([("donor.dna".to_string(), donor), ("vector.dna".to_string(), vector)]));
+        let opened = |path: &str| OpenParams { path: Some(path.into()), document: None };
+        let cutting = Protocol::restriction_cloning(&CloningTemplate {
+            name: "geneX into vector".into(),
+            vector: Some(opened("vector.dna")),
+            donor: opened("donor.dna"),
+            insert_enzymes: names(&["EcoRI", "BamHI"]),
+            vector_enzymes: names(&["EcoRI", "BamHI"]),
+            insert: Some("geneX".into()),
+            replace: Some("1001..1100".into()),
+            dephosphorylate: true,
+            ..CloningTemplate::default()
+        });
+        let by_cutting = run(&cutting, &maps, EnzymeDb::builtin());
+        let cut_product = by_cutting.step("product").unwrap();
+        assert_eq!(cut_product.status, Status::Done, "{:?}", cut_product.error);
+
+        // The same cloning with the vector's backbone copied by PCR instead.
+        let mut copying = cutting.clone();
+        let copy = copying.copy_out("cut_vector").unwrap();
+        let by_pcr = run(&copying, &maps, EnzymeDb::builtin());
+        for step in &by_pcr.steps {
+            assert_eq!(step.status, Status::Done, "{}: {:?}", step.id, step.error);
+        }
+        // BamHI cuts nearest the part's end, where the forward primer sits, so it goes on that
+        // primer however the enzymes were listed. Both routes give the same plasmid.
+        let placed = by_pcr.step(&copy).unwrap().findings.tail_enzymes.clone();
+        assert_eq!(placed, [Some("BamHI".to_string()), Some("EcoRI".to_string())], "the tails go where they cut");
+        let pcr_product = by_pcr.step("product").unwrap();
+        assert_eq!(pcr_product.findings.flipped, cut_product.findings.flipped, "the insert goes in the same way round");
+        let made = &pcr_product.outputs[0].doc;
+        assert!(made.is_circular() && made.features.iter().any(|f| f.name == "geneX"), "the insert is in the new plasmid");
+        // The two routes differ by a few bases on purpose: cutting leaves out the stretch between
+        // the two sites, while the PCR leaves out the stretch that was marked.
+        assert!(made.len().abs_diff(cut_product.outputs[0].doc.len()) < 20, "{} against {}", made.len(), cut_product.outputs[0].doc.len());
+
+        // The JSON names the part the step marks, not the rest of the map it copies.
+        let copy_index = copying.steps.iter().position(|s| s.id == copy).unwrap();
+        let value = by_pcr.to_json(&copying);
+        assert_eq!(value["steps"][copy_index]["part"]["start"], 1001, "{}", value["steps"][copy_index]);
+        assert_eq!(value["steps"][copy_index]["part"]["end"], 1100);
+    }
+
+    #[test]
+    fn changing_the_insert_enzymes_keeps_a_backbone_pcr_in_step_with_its_trim() {
+        // The donor's new enzymes carry over to the vector's lane. When that lane is a PCR, its
+        // tails and the cut that trims them have to take the new enzymes together: following
+        // only the cut leaves the two with different enzymes and the join has nothing to pair.
+        // The vector takes the insert's enzymes, which is what an empty vector list means, so
+        // the donor's change has something to carry over to.
+        let mut replaced = template();
+        replaced.replace = Some("1001..1100".into());
+        replaced.vector_enzymes = Vec::new();
+        let mut protocol = Protocol::restriction_cloning(&replaced);
+        let copy = protocol.copy_out("cut_vector").unwrap();
+        protocol.set_enzymes("cut_donor", names(&["EcoRI", "BglII"]), true).unwrap();
+        let tails = match protocol.step(&copy).map(|s| &s.action) {
+            Some(Action::Amplify(p)) => p.enzymes(),
+            _ => panic!("{copy} is a PCR"),
+        };
+        let trim = match protocol.step("cut_vector").map(|s| &s.action) {
+            Some(Action::Digest(d)) => d.enzymes.clone(),
+            _ => panic!("cut_vector is a digest"),
+        };
+        assert!(same_names(&tails, &trim), "the PCR's tails and its trim keep the same enzymes: {tails:?} and {trim:?}");
+        assert!(same_names(&tails, &names(&["EcoRI", "BglII"])), "and they are the ones the donor took: {tails:?}");
+    }
+
+    #[test]
+    fn a_backbone_tail_is_ruled_out_only_when_it_would_split_the_backbone() {
+        let db = EnzymeDb::builtin();
+        let one = |name: &str| *db.resolve(&[name]).unwrap().first().unwrap();
+        // A backbone with an EcoRI site ten bases from its end. Cutting there takes that end
+        // off, which is what the trim is for, so the enzyme is not ruled out.
+        let mut near_end = clean(2900, 7);
+        near_end[2884..2890].copy_from_slice(b"GAATTC");
+        assert!(!splits_copy(&near_end, one("EcoRI"), true), "a site near the end only trims it");
+        assert!(splits_copy(&near_end, one("EcoRI"), false), "the same site would split a part being copied");
+        // A flank far from the end is still only the flank: the trim cuts there and takes that
+        // stretch off, which is what cutting the map itself would have done.
+        let mut far = clean(2900, 7);
+        far[700..706].copy_from_slice(b"GAATTC");
+        assert!(!splits_copy(&far, one("EcoRI"), true), "one cut is the flank, wherever along the backbone it falls");
+        // Two cuts leave the trim no single answer, so a stretch of the backbone goes with them.
+        let mut twice = clean(2900, 7);
+        twice[700..706].copy_from_slice(b"GAATTC");
+        twice[1400..1406].copy_from_slice(b"GAATTC");
+        assert!(splits_copy(&twice, one("EcoRI"), true), "two cuts take a piece out of the backbone");
+        assert!(!splits_copy(&twice, one("SalI"), true), "an enzyme that does not cut is never a problem");
+        // A plain PCR has no such leeway: any site inside the part splits the part.
+        assert!(splits_copy(&far, one("EcoRI"), false));
+    }
+
+    #[test]
+    fn a_list_too_long_for_two_tails_leaves_the_protocol_alone() {
+        // Two primers carry two tails. A longer list must be refused before anything changes,
+        // or the cut takes the enzymes and the PCR beside it does not.
+        let mut replaced = template();
+        replaced.replace = Some("1001..1100".into());
+        replaced.vector_enzymes = Vec::new();
+        let mut protocol = Protocol::restriction_cloning(&replaced);
+        protocol.copy_out("cut_vector").unwrap();
+        let before = protocol.clone();
+        assert!(protocol.set_enzymes("cut_donor", names(&["XhoI", "NcoI", "KpnI"]), true).is_err());
+        assert_eq!(protocol, before, "a refused change leaves every step as it was");
     }
 
     #[test]
@@ -4307,13 +4688,16 @@ mod tests {
         // asks for the piece that holds geneX, as before.
         assert_eq!(protocol.cut_out("insert").unwrap(), "cut_donor");
         assert_eq!(protocol, Protocol::restriction_cloning(&template()));
-        // Neither can be done twice, a vector's cut takes a part out rather than freeing one, and
-        // a lane needs a cut.
+        // Neither can be done twice, a vector's lane copies the rest of the map round its part
+        // (a backbone PCR), and a lane needs a cut.
         assert!(protocol.cut_out("donor").is_err());
         let mut replaced = template();
         replaced.replace = Some("1001..1100".into());
         let mut protocol = Protocol::restriction_cloning(&replaced);
-        assert!(protocol.copy_out("vector").is_err());
+        assert_eq!(protocol.copy_out("vector").unwrap(), "pcr_vector");
+        assert!(matches!(protocol.step("pcr_vector").map(|s| &s.action), Some(Action::Amplify(p)) if p.backbone));
+        assert!(protocol.copy_out("vector").is_err(), "the lane copies already");
+        assert_eq!(protocol.cut_out("vector").unwrap(), "cut_vector");
         assert!(protocol.copy_out("nothing").is_err());
         protocol.steps.push(open("spare", "donor.dna"));
         assert!(protocol.copy_out("spare").is_err());

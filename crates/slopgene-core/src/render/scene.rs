@@ -104,6 +104,8 @@ pub enum Tag {
     Track(usize),
     /// A difference: the track's index, then the mark's index in that track.
     Difference(usize, usize),
+    /// A called base of a sequencing read, by its position in the read (0-based).
+    Base(usize),
     /// A piece of a cut molecule, by its index in the ring's pieces.
     Piece(usize),
 }

@@ -34,7 +34,7 @@ use crate::style::{self, Palette};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, DragAndDrop, Key, LayerId, Order, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, pos2, vec2,
 };
-use slopgene_core::enzymes::{EnzymeDb, cut_counts, cut_counts_in};
+use slopgene_core::enzymes::{EnzymeDb, cut_counts_in};
 use slopgene_core::excise::{self, NearCut, NearestCuts};
 use slopgene_core::gel::{GelOptions, Ladder, Lane, render_gel};
 use slopgene_core::protocol::{
@@ -385,25 +385,29 @@ impl ProtocolTab {
     }
 
     /// The enzymes of the set that could go on the primer tails of PCR step `step`: each with
-    /// whether it cuts inside the part, which rules it out, and how often it cuts the vector the
-    /// copy goes into. Listed again only when the protocol, its maps or the enzyme set changed.
+    /// whether it would split what the PCR copies, which rules it out, and how often it cuts the
+    /// vector the copy goes into. Listed again only when the protocol, its maps or the enzyme
+    /// set changed.
     fn tails(&mut self, step: usize) -> Option<&[TailChoice]> {
         let key: NearKey = (self.revision, self.run_key.clone(), step, self.set.clone());
         if self.tails.as_ref().is_none_or(|(k, _)| *k != key) {
             let result = self.run.steps.get(step)?;
             let template = result.inputs.first()?;
             let region = result.findings.region?;
+            let backbone = matches!(self.protocol.steps.get(step).map(|s| &s.action), Some(Action::Amplify(p)) if p.backbone);
             let enzymes = EnzymeDb::builtin().set(&self.set).unwrap_or_default();
             let bases = region.extract(&template.doc.seq);
-            let inside = cut_counts(&bases, false, &enzymes);
             let vector = other_plasmid(&self.protocol, &self.run, step);
             let in_vector = vector.as_ref().map(|v| cut_counts_in(v, &enzymes));
-            let mut found: Vec<TailChoice> = inside
+            // The same judgement the run makes, so an enzyme the panel offers is one the run
+            // does not warn about. A backbone PCR's trim is meant to cut beside the part, so
+            // only an enzyme that would split the backbone itself is left out.
+            let mut found: Vec<TailChoice> = enzymes
                 .iter()
                 .enumerate()
-                .map(|(ii, (enzyme, count))| TailChoice {
+                .map(|(ii, enzyme)| TailChoice {
                     name: enzyme.name.clone(),
-                    cuts_part: *count > 0,
+                    cuts_part: protocol::splits_copy(&bases, enzyme, backbone),
                     vector_cuts: in_vector.as_ref().and_then(|v| v.get(ii)).map(|(_, n)| *n),
                 })
                 .collect();
@@ -435,19 +439,6 @@ struct TailChoice {
     vector_cuts: Option<usize>,
 }
 
-/// The join that the pieces of step `step` go into, and which of its inputs they are.
-fn feeds(protocol: &Protocol, step: usize) -> Option<(usize, usize)> {
-    let mut lineage: Vec<&str> = vec![protocol.steps.get(step)?.id.as_str()];
-    for (ii, later) in protocol.steps.iter().enumerate().skip(step + 1) {
-        let Some(position) = later.inputs.iter().position(|r| lineage.contains(&split_reference(r).0)) else { continue };
-        if matches!(later.action, Action::Ligate(_)) {
-            return Some((ii, position));
-        }
-        lineage.push(&later.id);
-    }
-    None
-}
-
 /// The map a reference's lineage starts from: its first input, followed back to an open step.
 fn source_of(protocol: &Protocol, reference: &str) -> Option<usize> {
     let mut id = split_reference(reference).0.to_string();
@@ -466,7 +457,7 @@ fn source_of(protocol: &Protocol, reference: &str) -> Option<usize> {
 /// The map at the start of the other lane of the join that cut `step` feeds: the vector, for the
 /// insert's cut.
 fn other_plasmid(protocol: &Protocol, run: &Run, step: usize) -> Option<Document> {
-    let (join, mine) = feeds(protocol, step)?;
+    let (join, mine) = protocol.join_of(step)?;
     protocol.steps[join]
         .inputs
         .iter()
@@ -478,7 +469,7 @@ fn other_plasmid(protocol: &Protocol, run: &Run, step: usize) -> Option<Document
 /// The piece the pieces of cut `step` are joined to, as the run made it: the backbone, for the
 /// insert's cut.
 fn partner(protocol: &Protocol, run: &Run, step: usize) -> Option<Piece> {
-    let (join, mine) = feeds(protocol, step)?;
+    let (join, mine) = protocol.join_of(step)?;
     protocol.steps[join].inputs.iter().enumerate().filter(|(ii, _)| *ii != mine).find_map(|(_, input)| run.resolve(input).first().map(|p| (*p).clone()))
 }
 
@@ -898,7 +889,9 @@ fn apply(tab: &mut ProtocolTab, edits: Vec<Edit>) -> Requests {
                             tab.selected = index;
                         }
                         tab.zoom = None;
-                        tell(tab, format!("The part is now copied out of {map} by PCR. Choose the enzymes for the primers' tails in the panel."));
+                        let backbone = matches!(tab.protocol.step(&copy).map(|s| &s.action), Some(Action::Amplify(p)) if p.backbone);
+                        let what = if backbone { "The rest of the map round the part is" } else { "The part is" };
+                        tell(tab, format!("{what} now copied out of {map} by PCR. Choose the enzymes for the primers' tails in the panel."));
                     }
                     Err(e) => tab.notice = Some((e.to_string(), Instant::now())),
                 }
@@ -1012,6 +1005,11 @@ fn status_color(status: Status, palette: &Palette) -> Color32 {
 /// The last part of a path, for showing which file a step opens.
 fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+}
+
+/// Whether step `step` is a PCR that copies its map's backbone rather than the part it marks.
+fn backbone_pcr(tab: &ProtocolTab, step: Option<usize>) -> bool {
+    matches!(step.and_then(|s| tab.protocol.steps.get(s)).map(|s| &s.action), Some(Action::Amplify(p)) if p.backbone)
 }
 
 /// The cut whose choices the panel and the detailed view offer: the step shown when it is a cut,
@@ -1524,8 +1522,8 @@ fn card_menu(ui: &mut egui::Ui, tab: &ProtocolTab, board: &Board, card: usize, d
 }
 
 /// The menu items that switch a lane between cutting its part out and copying it by PCR, on the
-/// plasmid, PCR or cut card of the lane. A vector's cut takes a part out for the insert, so its
-/// lane offers neither.
+/// plasmid, PCR or cut card of the lane. A vector's lane copies its backbone, the rest of the
+/// map round the part the insert replaces, so its wording differs.
 fn lane_switch(ui: &mut egui::Ui, tab: &ProtocolTab, board: &Board, card: usize, edits: &mut Vec<Edit>) {
     let Some(step) = board.cards[card].step else { return };
     let id = tab.protocol.steps[step].id.as_str();
@@ -1543,22 +1541,37 @@ fn lane_switch(ui: &mut egui::Ui, tab: &ProtocolTab, board: &Board, card: usize,
     let Some(cut) = cut else { return };
     ui.separator();
     if tab.protocol.amplify_before(&cut).is_some() {
-        if ui
-            .button("Cut the part out instead of copying it")
-            .on_hover_text("Take the PCR out: the enzymes then cut the part straight out of the map")
-            .clicked()
-        {
+        if cut_out_button(ui, tab.protocol.backbone_lane(&cut)).clicked() {
             edits.push(Edit::CutOut(step));
             ui.close();
         }
-    } else if protocol::part_role(&tab.protocol, &cut) != Some(PartRole::Replace)
-        && ui
-            .button("Copy the part out by PCR instead")
-            .on_hover_text("Copy the part with primers that carry the enzyme sites on their tails, then cut the tails off")
-            .clicked()
-    {
+    } else if copy_out_button(ui, tab, &cut).clicked() {
         edits.push(Edit::CopyOut(step));
         ui.close();
+    }
+}
+
+/// The button that switches a lane to copying by PCR, worded for what the PCR copies: the part,
+/// or for a vector's cut the rest of the plasmid round the part. The same button is on the
+/// lane's cards and in the panel, so it is at hand wherever the enzymes are chosen.
+fn copy_out_button(ui: &mut egui::Ui, tab: &ProtocolTab, cut: &str) -> egui::Response {
+    if tab.protocol.backbone_lane(cut) {
+        ui.button("Copy the backbone out by PCR instead").on_hover_text(
+            "Copy the rest of the plasmid round the part by PCR, with the enzyme sites on the primers' tails, then cut the tails off. The way when the enzymes do not cut the plasmid where they should.",
+        )
+    } else {
+        ui.button("Copy the part out by PCR instead")
+            .on_hover_text("Copy the part with primers that carry the enzyme sites on their tails, then cut the tails off. The way when the enzymes cut inside the part, or do not cut the map.")
+    }
+}
+
+/// The button that switches a lane back from copying by PCR to cutting with the enzymes.
+fn cut_out_button(ui: &mut egui::Ui, backbone: bool) -> egui::Response {
+    if backbone {
+        ui.button("Cut the plasmid instead of copying it")
+            .on_hover_text("Take the PCR out: the enzymes then cut the part out of the plasmid, and the rest is the backbone")
+    } else {
+        ui.button("Cut the part out instead of copying it").on_hover_text("Take the PCR out: the enzymes then cut the part straight out of the map")
     }
 }
 
@@ -1642,6 +1655,7 @@ fn draw_card(
             // What the empty place waits for, or why its step failed, inside it.
             let waiting = match (c.kind, status) {
                 (Kind::Cut, Some(Status::NeedsChoice)) => "click to choose\nwhere to cut",
+                (Kind::Copy, Some(Status::NeedsChoice)) if backbone_pcr(tab, c.step) => "click to mark\nthe part to leave out",
                 (Kind::Copy, Some(Status::NeedsChoice)) => "click to mark\nthe part to copy",
                 (Kind::Join | Kind::Cut | Kind::Copy, Some(Status::Failed)) => "see the panel\nfor why",
                 (Kind::Join | Kind::Cut | Kind::Copy, _) => "waits for\nthe steps above",
@@ -1729,11 +1743,13 @@ fn draw_card(
         }
         (Kind::Join, _, Some(Made::Option(ii))) => format!("Option {}: the insert fits either way round. Click to zoom in and choose.", ii + 1),
         (Kind::Plasmid, _, _) if board.copy_after(card).is_some() => {
-            "Click to zoom into the map: mark the part to copy there, and choose the enzymes for the primers' tails in the panel.".into()
+            let what = protocol::marked_words(backbone_pcr(tab, board.copy_after(card).and_then(|c| board.cards[c].step)));
+            format!("Click to zoom into the map: mark {what} there, and choose the enzymes for the primers' tails in the panel.")
         }
         (Kind::Plasmid, _, _) => "Click to zoom into the map: mark the part there, and click the cuts.".into(),
         (Kind::Copy, _, _) => {
-            "Click to zoom into the map, where the primers are drawn: mark the part to copy there, and choose the tail enzymes in the panel.".into()
+            let what = protocol::marked_words(backbone_pcr(tab, c.step));
+            format!("Click to zoom into the map, where the primers are drawn: mark {what} there, and choose the tail enzymes in the panel.")
         }
         (Kind::Cut, false, _) if status == Some(Status::NeedsChoice) => "Click to zoom into the plasmid's map: mark the part there, and click the cuts.".into(),
         (Kind::Cut, true, _) => "Click to zoom into the pieces. Drag the green piece onto another plasmid, or onto the new plasmid, to put it in.".into(),
@@ -2265,29 +2281,30 @@ fn detail(
     };
     let marked = map_cut.and_then(|s| tab.run.steps.get(s)).is_some_and(|r| r.findings.region.is_some());
     let copying = map_cut.is_some_and(|s| matches!(tab.protocol.steps[s].action, Action::Amplify(_)));
-    let marking = match (copying, marked) {
+    let what = protocol::marked_words(backbone_pcr(tab, map_cut));
+    let marking: String = match (copying, marked) {
         (true, true) => {
-            "Drag across the map to mark the part to copy, or click a feature. The primers anneal at its ends and are drawn on the map. Choose the enzymes for their tails in the panel."
+            format!("Drag across the map to mark {what}, or click a feature. The primers anneal at its ends and are drawn on the map. Choose the enzymes for their tails in the panel.")
         }
-        (true, false) => "Drag across the map to mark the part to copy, or click a feature. Primers are then designed for it.",
+        (true, false) => format!("Drag across the map to mark {what}, or click a feature. Primers are then designed for it."),
         (false, true) => {
-            "Drag across the map to mark the part, or click a feature. Click an enzyme to cut there: the chosen cuts are bold, and a second click takes one off."
+            "Drag across the map to mark the part, or click a feature. Click an enzyme to cut there: the chosen cuts are bold, and a second click takes one off.".into()
         }
-        (false, false) => "Drag across the map to mark the part you want, or click a feature. The enzymes that cut nearest it then appear on the map.",
+        (false, false) => "Drag across the map to mark the part you want, or click a feature. The enzymes that cut nearest it then appear on the map.".into(),
     };
     let others = tab.run.steps.get(step).is_some_and(|r| !r.findings.byproducts.is_empty());
-    let hint = match c.kind {
-        Kind::Plasmid if map_cut.is_none() => "This plasmid is not cut yet. On the bench, drag a green piece onto it to put the piece in.",
+    let hint: String = match c.kind {
+        Kind::Plasmid if map_cut.is_none() => "This plasmid is not cut yet. On the bench, drag a green piece onto it to put the piece in.".into(),
         Kind::Plasmid | Kind::Copy => marking,
         Kind::Cut if unpieced && board.before(card).is_some() => marking,
-        Kind::Cut => "Green pieces go on into the new plasmid. Grey pieces are left over. Click a piece to keep it instead.",
+        Kind::Cut => "Green pieces go on into the new plasmid. Grey pieces are left over. Click a piece to keep it instead.".into(),
         Kind::Join if waits && others => {
-            "The insert fits either way round. The arrowheads show which way each gene reads. Choose the plasmid you want. The grey plasmids on the right form in the same tube."
+            "The insert fits either way round. The arrowheads show which way each gene reads. Choose the plasmid you want. The grey plasmids on the right form in the same tube.".into()
         }
-        Kind::Join if waits => "The insert fits either way round. The arrowheads show which way each gene reads. Choose the plasmid you want.",
-        Kind::Join if others => "The new plasmid, with the other plasmids its tube makes on the right. The shaded stretch is the insert.",
-        Kind::Join => "The new plasmid. The shaded stretch is the insert, and the marks show where the pieces were joined.",
-        _ => "",
+        Kind::Join if waits => "The insert fits either way round. The arrowheads show which way each gene reads. Choose the plasmid you want.".into(),
+        Kind::Join if others => "The new plasmid, with the other plasmids its tube makes on the right. The shaded stretch is the insert.".into(),
+        Kind::Join => "The new plasmid. The shaded stretch is the insert, and the marks show where the pieces were joined.".into(),
+        _ => String::new(),
     };
     top.label(RichText::new(hint).color(palette.muted));
 
@@ -3104,6 +3121,12 @@ fn cut_section(
     {
         edits.push(Edit::SetEnzymes(cut, insert_enzymes));
     }
+    // The other way to the piece: by PCR, with the enzyme sites on the primers' tails. It is
+    // the way out when the enzymes do not cut the map, or cut it in the wrong places.
+    ui.add_space(4.0);
+    if copy_out_button(ui, tab, &tab.protocol.steps[cut].id).clicked() {
+        edits.push(Edit::CopyOut(cut));
+    }
 
     pieces_and_gel(ui, tab, board, cut, &params.enzymes.join("+"), palette, edits);
 }
@@ -3196,11 +3219,16 @@ fn trim_section(ui: &mut egui::Ui, tab: &ProtocolTab, board: &Board, cut: usize,
         RichText::new(format!("The cut trims the primers' tails with {enzymes}, so the piece gets the sticky ends the vector has. The enzymes are the tails', chosen on the PCR step."))
             .color(palette.ink),
     );
-    if let Some(copy) = copy
-        && ui.small_button("Choose the tail enzymes").clicked()
-    {
-        edits.push(Edit::Select(copy));
-    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(copy) = copy
+            && ui.small_button("Choose the tail enzymes").clicked()
+        {
+            edits.push(Edit::Select(copy));
+        }
+        if cut_out_button(ui, tab.protocol.backbone_lane(&tab.protocol.steps[cut].id)).clicked() {
+            edits.push(Edit::CutOut(cut));
+        }
+    });
     pieces_and_gel(ui, tab, board, cut, &params.enzymes.join("+"), palette, edits);
 }
 
@@ -3229,7 +3257,21 @@ fn copy_section(
     let result = tab.run.steps.get(copy);
     let parent = result.and_then(|r| r.inputs.first());
     let part = params.region.clone();
-    part_section(ui, tab, copy, parent, &part, result.and_then(|r| r.findings.region), "The part to copy", docs, palette, edits);
+    // A backbone PCR's region is the rest of the map, so the part itself is found again for the
+    // selection to compare with.
+    let marked = match (params.backbone, parent, &part) {
+        (true, Some(parent), Some(part)) => protocol::locate(&parent.doc, part).ok(),
+        _ => result.and_then(|r| r.findings.region),
+    };
+    let title = if params.backbone { "The part to leave out, which the insert replaces" } else { "The part to copy" };
+    part_section(ui, tab, copy, parent, &part, marked, title, docs, palette, edits);
+    if params.backbone {
+        ui.label(
+            RichText::new("The primers anneal at the two ends of this part and point away from it, so the product is the rest of the plasmid: the backbone.")
+                .small()
+                .color(palette.muted),
+        );
+    }
 
     // The enzyme sites on the primers' tails: one enzyme for each primer, from those that do not
     // cut inside the part. The ones that open the vector once come first, as the ends must match.
@@ -3238,11 +3280,30 @@ fn copy_section(
     let other = other_plasmid(&tab.protocol, &tab.run, copy).map(|d| d.name);
     match (listed, &part) {
         (Some(listed), Some(part)) => {
-            for (forward, chosen) in [(true, &params.forward_enzyme), (false, &params.reverse_enzyme)] {
-                let (which, end) = if forward { ("Forward primer", "start") } else { ("Reverse primer", "end") };
-                ui.label(RichText::new(format!("{which}, at the {end} of {part}")).small().color(palette.muted));
+            // Which enzyme is on which primer as the run placed them, since a backbone PCR's
+            // tails go by where they cut and not by the order they were named in.
+            let placed = result.map(|r| r.findings.tail_enzymes.clone()).filter(|t| t.iter().any(Option::is_some));
+            let on_primer = |forward: bool| match (&placed, forward) {
+                (Some(placed), true) => placed[0].clone(),
+                (Some(placed), false) => placed[1].clone(),
+                (None, true) => params.forward_enzyme.clone(),
+                (None, false) => params.reverse_enzyme.clone(),
+            };
+            for (forward, chosen) in [(true, on_primer(true)), (false, on_primer(false))] {
+                let which = if forward { "Forward primer" } else { "Reverse primer" };
+                let place = match (params.backbone, forward) {
+                    (true, true) => format!("just after {part}, pointing away from it"),
+                    (true, false) => format!("just before {part}, pointing away from it"),
+                    (false, true) => format!("at the start of {part}"),
+                    (false, false) => format!("at the end of {part}"),
+                };
+                ui.label(RichText::new(format!("{which}, {place}")).small().color(palette.muted));
                 ui.horizontal_wrapped(|ui| {
-                    for choice in listed.iter().filter(|c| !c.cuts_part) {
+                    // An enzyme that would split what a plain PCR copies is left out: nothing
+                    // can be done with it. A backbone's flanking enzyme often cuts the copy
+                    // once, which is the very cut the trim uses, so a backbone offers them all
+                    // and names the awkward ones underneath instead of hiding them.
+                    for choice in listed.iter().filter(|c| params.backbone || !c.cuts_part) {
                         let on = chosen.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&choice.name));
                         if tail_chip(ui, choice, on, other.as_deref(), palette).clicked() {
                             edits.push(Edit::PickTail(copy, forward, choice.name.clone()));
@@ -3252,7 +3313,12 @@ fn copy_section(
             }
             let inside: Vec<&str> = listed.iter().filter(|c| c.cuts_part).map(|c| c.name.as_str()).collect();
             if !inside.is_empty() {
-                ui.label(RichText::new(format!("These cut inside {part}, so they are left out: {}", inside.join(", "))).small().color(palette.faint));
+                let words = if params.backbone {
+                    format!("These cut the backbone more than once, so trimming would take a piece out of it: {}", inside.join(", "))
+                } else {
+                    format!("These cut inside {part}, so they are left out: {}", inside.join(", "))
+                };
+                ui.label(RichText::new(words).small().color(palette.faint));
             }
         }
         _ => {
@@ -3280,6 +3346,11 @@ fn copy_section(
         && ui.small_button(format!("Use the vector's enzymes ({})", protocol::and_list(&vector_enzymes))).clicked()
     {
         edits.push(Edit::SetEnzymes(copy, vector_enzymes));
+    }
+    // The way back to cutting the map with the enzymes, without a PCR.
+    ui.add_space(4.0);
+    if cut_out_button(ui, params.backbone).clicked() {
+        edits.push(Edit::CutOut(copy));
     }
 
     // The primers: each with its sequence to copy out, and the way to keep them, to take another
@@ -3363,7 +3434,7 @@ fn tail_chip(ui: &mut egui::Ui, choice: &TailChoice, chosen: bool, other: Option
 /// The cut of the insert that goes into the same join as cut `cut`: for a vector's cut, the
 /// insert's.
 fn insert_cut(tab: &ProtocolTab, cut: usize) -> Option<usize> {
-    let (join, mine) = feeds(&tab.protocol, cut)?;
+    let (join, mine) = tab.protocol.join_of(cut)?;
     tab.protocol.steps[join].inputs.iter().enumerate().filter(|(ii, _)| *ii != mine).find_map(|(_, input)| {
         // Follow the input back to the cut it came from.
         let mut id = split_reference(input).0.to_string();
@@ -3647,7 +3718,8 @@ fn digest_editor(ui: &mut egui::Ui, tab: &ProtocolTab, index: usize, params: &Di
 /// What a PCR copies and with what, as typed: the part, the enzyme on each primer's tail, and the
 /// primers themselves, which are designed when left empty.
 fn amplify_editor(ui: &mut egui::Ui, tab: &ProtocolTab, index: usize, params: &AmplifyParams, palette: &Palette, edits: &mut Vec<Edit>) {
-    field_label(ui, "Copy (a feature or a range)", palette);
+    let marks = if params.backbone { "Leave out (a feature or a range)" } else { "Copy (a feature or a range)" };
+    field_label(ui, marks, palette);
     if let Some(text) = committed_text(ui, egui::Id::unique(("protocol-region", tab.id, index)), params.region.as_deref().unwrap_or(""), "EGFP, or 389..1108") {
         let text = text.trim().to_string();
         edits.push(Edit::SetPart(index, (!text.is_empty()).then_some(text)));
@@ -4158,13 +4230,15 @@ mod tests {
         area: Rect,
         /// Every text the last frame painted, to check what a person would read.
         texts: Vec<String>,
+        /// Whether the panel on the right is drawn too.
+        panel: bool,
     }
 
     impl Screen {
         fn new() -> Screen {
             let ctx = egui::Context::default();
             crate::style::install_fonts(&ctx);
-            Screen { ctx, time: 0.0, area: Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0)), texts: Vec::new() }
+            Screen { ctx, time: 0.0, area: Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0)), texts: Vec::new(), panel: false }
         }
 
         fn frame(&mut self, tab: &mut ProtocolTab, events: Vec<egui::Event>) {
@@ -4172,7 +4246,7 @@ mod tests {
             let raw = egui::RawInput { events, time: Some(self.time), screen_rect: Some(self.area), ..Default::default() };
             let settings = ViewSettings::default();
             let mut output = self.ctx.run_ui(raw, |ui| {
-                show(ui, tab, &[], &settings, true, false);
+                show(ui, tab, &[], &settings, true, self.panel);
             });
             output.textures_delta.clear();
             self.texts = output
@@ -4432,6 +4506,61 @@ mod tests {
         // The way back is one undo.
         assert!(tab.undo());
         assert_eq!(tab.protocol.step(&join.id).unwrap().inputs, names(&["cip", "insert"]));
+    }
+
+    #[test]
+    fn the_panel_offers_to_copy_by_pcr_and_a_vector_lane_copies_its_backbone() {
+        let mut tab = ProtocolTab::new(cloning(&["EcoRI", "BamHI"], Some("geneX")), None);
+        tab.refresh(&[], false);
+        // The panel of the insert's cut offers to copy the part by PCR, on the bench and zoomed
+        // into the map, where the enzymes are chosen.
+        tab.selected = step_index(&tab, "cut_donor");
+        let mut screen = Screen::new();
+        screen.panel = true;
+        screen.settle(&mut tab);
+        assert!(screen.texts.iter().any(|t| t == "Copy the part out by PCR instead"), "{:?}", screen.texts);
+        tab.zoom_to(step_index(&tab, "donor"));
+        screen.settle(&mut tab);
+        assert!(screen.texts.iter().any(|t| t == "Copy the part out by PCR instead"), "{:?}", screen.texts);
+        tab.zoom = None;
+        // The vector's cut offers to copy the backbone instead.
+        tab.selected = step_index(&tab, "cut_vector");
+        screen.settle(&mut tab);
+        assert!(screen.texts.iter().any(|t| t == "Copy the backbone out by PCR instead"), "{:?}", screen.texts);
+        let vector_cut = step_index(&tab, "cut_vector");
+        apply(&mut tab, vec![Edit::CopyOut(vector_cut)]);
+        let copy = step_index(&tab, "pcr_vector");
+        assert_eq!(tab.selected, copy);
+        let Action::Amplify(params) = &tab.protocol.steps[copy].action else { panic!("pcr_vector is a PCR") };
+        assert!(params.backbone);
+        // Without a part the PCR waits for the part to leave out. With one it copies the rest of
+        // the vector round it, and the cloning runs through.
+        tab.refresh(&[], false);
+        assert_eq!(tab.run.steps[copy].status, Status::NeedsChoice);
+        apply(&mut tab, vec![Edit::SetPart(copy, Some("1001..1066".into()))]);
+        tab.refresh(&[], false);
+        for step in &tab.run.steps {
+            assert_eq!(step.status, Status::Done, "{}: {:?}", step.id, step.error);
+        }
+        assert_eq!(tab.run.steps[copy].findings.region, Some(Span::new(1066, 4000)));
+        // A tall screen, so the whole panel is painted below its long list of enzymes.
+        screen.area = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 3600.0));
+        screen.settle(&mut tab);
+        for words in ["COPY", "backbone by PCR", "Cut the plasmid instead of copying it", "THE PART TO LEAVE OUT, WHICH THE INSERT REPLACES"] {
+            assert!(screen.texts.iter().any(|t| t == words), "{words} is missing from {:?}", screen.texts);
+        }
+        // The vector's card shows the backbone kept and the part left as it is.
+        let laid = board(&tab.protocol, &tab.run);
+        let settings = ViewSettings::default();
+        let palette = Palette::get(false);
+        let vector_card = laid.card_of(step_index(&tab, "vector")).unwrap();
+        let shown = picture(&tab, &laid, vector_card, false, &settings, palette.raised).unwrap();
+        assert_eq!(shown.options.pieces.first().map(|p| (p.span, p.role)), Some((Span::new(1066, 4000), Role::Kept)));
+        // The panel's button takes the lane back to cutting the vector.
+        apply(&mut tab, vec![Edit::CutOut(copy)]);
+        assert!(tab.protocol.step("pcr_vector").is_none());
+        tab.refresh(&[], false);
+        assert_eq!(tab.run.step("product").unwrap().status, Status::Done, "{:?}", tab.run.step("product").unwrap().error);
     }
 
     #[test]

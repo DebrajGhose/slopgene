@@ -44,7 +44,7 @@ SlopGene is two programs that share one Rust library, so a digest, a PCR or a ma
 | Area | Functions |
 |---|---|
 | Files | `.dna`, `.rna` and `.prot` (byte-for-byte round trips, the default for saving), GenBank, FASTA, FASTQ, JSON, and Sanger traces (`.ab1`, `.scf`) for reading |
-| Viewing and editing | circular and linear maps, both strands with translations and enzyme cuts, insert, delete, replace, invert, reverse-complement, set origin, topology, features, primers, undo |
+| Viewing and editing | circular and linear maps, both strands with translations and enzyme cuts, chromatograms of Sanger reads with the quality of every call, insert, delete, replace, invert, reverse-complement, set origin, topology, features, primers, undo |
 | Enzymes | 581 commercial enzymes from REBASE, named sets, unique cutters, the sites that Dam, Dcm or EcoKI methylation blocks, digests with exact sticky ends and virtual gels |
 | Primers | melting temperatures, pairing scores and design by Primer3's method, binding sites with mismatches |
 | Cloning | PCR, restriction cloning, Gibson, NEBuilder HiFi and In-Fusion assembly, Golden Gate, the enzymes that cut nearest a marked part, and site-directed mutagenesis with the primers that make the change |
@@ -64,6 +64,7 @@ slopgene digest pUC19.dna -e EcoRI,PvuII --gel gel.png
 slopgene design-primers pGFP.dna --range 419..1138 --fwd-tail TAAGCAGAATTC
 slopgene align pDoom.dna pDoom_clone3.fa --show
 slopgene verify "sequencing/*.ab1" --refs "maps/"
+slopgene chromatogram read.ab1 --trimmed -o read.png
 slopgene mutate pGFP.dna --range 500..502 --to GCC -o pGFP_E28A.dna
 slopgene optimize pGFP.dna --feature GFP --table human -o pGFP_human.dna
 slopgene protocol new clone.json --vector pDoom.dna --insert pGFP.dna --cut-out GFP -e EcoRI,BamHI

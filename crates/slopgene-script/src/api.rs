@@ -105,6 +105,12 @@ pub const API: &[ApiEntry] = &[
     entry(SAVING, "doc.save(path, format) -> string", "Write in a named format: \"dna\", \"genbank\", \"fasta\" or \"json\"."),
     entry(SAVING, "doc.render(path) -> string", "Draw the map as SVG, or as PNG when the path ends in .png."),
     entry(SAVING, "doc.render(path, options) -> string", "Draw the map with options for width, height, enzymes, dark and colors."),
+    entry(SAVING, "doc.chromatogram(path) -> string", "Draw a sequencing read's chromatogram as SVG, or as PNG when the path ends in .png."),
+    entry(
+        SAVING,
+        "doc.chromatogram(path, options) -> string",
+        "Draw it with options for width, trace_height, bases_per_row, dark, quality (the bars over the bases) and trimmed (only the bases quality trimming keeps).",
+    ),
     entry(ENZYMES, "doc.sites(enzymes) -> [map]", "Every cutting site as a map with enzyme, start, end, strand and cut, in position order."),
     entry(ENZYMES, "doc.cut_counts(enzymes) -> map", "How many times each enzyme cuts, keyed by enzyme name."),
     entry(ENZYMES, "doc.unique_cutters(enzymes) -> [map]", "The enzymes that cut exactly once, as maps with enzyme and cut."),

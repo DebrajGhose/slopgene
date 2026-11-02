@@ -26,6 +26,7 @@
 
 mod align_view;
 mod app;
+mod chrom_view;
 mod doc;
 mod map_view;
 mod panels;

@@ -156,3 +156,43 @@ pub fn feature_color(kind: &str) -> Rgba {
         _ => GRAY_LIGHT,
     }
 }
+
+// The four dyes of a Sanger read, in the order A, C, G, T that [`crate::model::Trace`] keeps its
+// channels in. Every sequencing program draws a chromatogram in these colours, so a read looks
+// here as it does in the machine's own viewer. They lie outside the categorical palette on
+// purpose: a dye stands for a base, never for a feature.
+/// Adenine.
+pub const DYE_A: Rgba = Rgba::rgb(0x1B, 0x9E, 0x55);
+/// Cytosine.
+pub const DYE_C: Rgba = Rgba::rgb(0x20, 0x6B, 0xCB);
+/// Guanine, drawn black on a light background and light grey on a dark one.
+pub const DYE_G: Rgba = INK;
+pub const DYE_G_DARK: Rgba = Rgba::rgb(0xD2, 0xD2, 0xD2);
+/// Thymine.
+pub const DYE_T: Rgba = Rgba::rgb(0xD6, 0x27, 0x28);
+
+/// The colour of one dye channel, 0 to 3 for A, C, G and T. Anything else is drawn muted, which
+/// is what an ambiguous call gets.
+pub fn dye_color(channel: usize, theme: &Theme) -> Rgba {
+    match channel {
+        0 => DYE_A,
+        1 => DYE_C,
+        2 => {
+            if theme.dark {
+                DYE_G_DARK
+            } else {
+                DYE_G
+            }
+        }
+        3 => DYE_T,
+        _ => theme.muted,
+    }
+}
+
+/// The colour a called base is written in: its own dye, or muted for an ambiguous call.
+pub fn base_color(base: u8, theme: &Theme) -> Rgba {
+    match crate::model::Trace::channel_of(base) {
+        Some(channel) => dye_color(channel, theme),
+        None => theme.muted,
+    }
+}

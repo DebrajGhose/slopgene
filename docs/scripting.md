@@ -197,6 +197,8 @@ doc.save();
 | `doc.save(path, format) -> string` | Write in a named format: `"dna"`, `"genbank"`, `"fasta"` or `"json"`. |
 | `doc.render(path) -> string` | Draw the map as SVG, or as PNG when the path ends in .png. |
 | `doc.render(path, options) -> string` | Draw the map with options for width, height, enzymes, dark and colors. |
+| `doc.chromatogram(path) -> string` | Draw a sequencing read's chromatogram as SVG, or as PNG when the path ends in .png. |
+| `doc.chromatogram(path, options) -> string` | Draw it with options for width, trace_height, bases_per_row, dark, quality (the bars over the bases) and trimmed (only the bases quality trimming keeps). |
 
 Writes are atomic, so another program never sees a half-written file.
 An unedited SnapGene file is written back byte for byte.

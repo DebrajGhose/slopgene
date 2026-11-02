@@ -447,6 +447,37 @@ fn register_documents(engine: &mut Engine) {
     });
     engine.register_fn("render", |d: &mut Doc, path: &str| -> R<String> { render_to(&d.doc, path, Map::new()) });
     engine.register_fn("render", |d: &mut Doc, path: &str, options: Map| -> R<String> { render_to(&d.doc, path, options) });
+    engine.register_fn("chromatogram", |d: &mut Doc, path: &str| -> R<String> { chromatogram_to(&d.doc, path, Map::new()) });
+    engine.register_fn("chromatogram", |d: &mut Doc, path: &str, options: Map| -> R<String> { chromatogram_to(&d.doc, path, options) });
+}
+
+/// Draw a sequencing read's chromatogram to SVG or PNG. Options: width, trace_height,
+/// bases_per_row, dark, quality (the bars over the bases), trimmed (only the bases quality
+/// trimming keeps).
+fn chromatogram_to(doc: &Document, path: &str, options: Map) -> R<String> {
+    use slopgene_core::render::chromatogram::{ChromatogramOptions, render as draw};
+    let num = |k: &str, default: f32| {
+        options.get(k).and_then(|v| v.as_float().ok().map(|f| f as f32).or_else(|| v.as_int().ok().map(|i| i as f32))).unwrap_or(default)
+    };
+    let flag = |k: &str, default: bool| options.get(k).and_then(|v| v.as_bool().ok()).unwrap_or(default);
+    if !doc.molecule.is_nucleic() {
+        return Err(format!("{} is not DNA, so it has no chromatogram", doc.name).into());
+    }
+    // Only the stretch quality trimming keeps, when asked for and when it kept anything.
+    let span = flag("trimmed", false).then(|| doc.usable()).filter(|s| !s.is_empty());
+    let dark = flag("dark", false);
+    let chrom = ChromatogramOptions {
+        width: num("width", 1000.0),
+        trace_height: num("trace_height", 90.0),
+        theme: if dark { Theme::dark() } else { Theme::light() },
+        bases_per_row: num("bases_per_row", 60.0).max(10.0) as usize,
+        show_quality: flag("quality", true),
+        span,
+        ..ChromatogramOptions::default()
+    };
+    let scene = draw(doc, &chrom);
+    files::save_scene(&scene, std::path::Path::new(path), 2.0).map_err(|e| e.to_string())?;
+    Ok(path.to_string())
 }
 
 /// Draw a map to SVG or PNG. Options: width, height, enzymes (set or list, "none"), dark,

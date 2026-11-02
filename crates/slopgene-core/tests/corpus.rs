@@ -8,6 +8,7 @@
 //! Run with `cargo test -p slopgene-core --test corpus -- --nocapture` to see the report.
 
 use slopgene_core::io::{self, Format, snapgene};
+use slopgene_core::primers::BindingRules;
 use slopgene_core::xml::{self, canonical};
 use slopgene_core::*;
 use std::collections::BTreeMap;
@@ -81,6 +82,23 @@ fn compare_models(a: &Document, b: &Document) -> Option<String> {
 }
 
 /// For a primer site, how many of the annealed bases match the primer (as read on its strand).
+/// How many bases of the primer's 3' end match the template at a site, counted from that end.
+/// This is what `BindingRules::min_continuous_match` asks of a binding site, and a span whose
+/// coordinates slipped loses it at once, while a mismatch further back leaves it untouched.
+fn three_prime_run(doc: &Document, primer: &Primer, site: &BindingSite) -> usize {
+    let template = site.span.extract(&doc.seq).to_ascii_uppercase();
+    let primer_seq = primer.seq.to_ascii_uppercase().into_bytes();
+    let same = |a: u8, b: u8| alphabet::iupac_matches(a, b) || alphabet::iupac_matches(b, a);
+    if site.strand == Strand::Reverse {
+        // The primer reads along the bottom strand, so its 3' end sits at the site's start.
+        let rc = alphabet::revcomp(&primer_seq);
+        rc.iter().zip(&template).take_while(|(p, t)| same(**p, **t)).count()
+    } else {
+        // Its 3' end sits at the site's end.
+        primer_seq.iter().rev().zip(template.iter().rev()).take_while(|(p, t)| same(**p, **t)).count()
+    }
+}
+
 fn site_match(doc: &Document, primer: &Primer, site: &BindingSite) -> (usize, usize) {
     let template = site.span.extract(&doc.seq).to_ascii_uppercase();
     let primer_seq = primer.seq.to_ascii_uppercase().into_bytes();
@@ -97,7 +115,7 @@ fn site_match(doc: &Document, primer: &Primer, site: &BindingSite) -> (usize, us
 
 /// Insert bases into every SnapGene file, write it, read it back and check the result is
 /// consistent: features away from the edit still cover the same bases, stale history and
-/// derived packets are gone, and every recomputed primer site matches the new template.
+/// derived packets are gone, and every recomputed primer site still anneals where it says.
 #[test]
 fn corpus_edit_round_trip() {
     let dirs = corpus_dirs();
@@ -144,11 +162,16 @@ fn corpus_edit_round_trip() {
                 failures.push(format!("{}: stale packet 0x{stale:02x} kept after an edit", path.display()));
             }
         }
+        // A site that survived the edit must still be one the binding rules would find: the
+        // primer's 3' end has to match the template for the rules' run of contiguous bases.
+        // Mismatches further back are allowed, as SnapGene allows them, so a real site need not
+        // match in full. A span whose coordinates slipped loses its 3' match at once.
+        let least = BindingRules::default().min_continuous_match;
         for primer in &back.primers {
             for site in &primer.sites {
-                let (matches, len) = site_match(&back, primer, site);
-                if matches != len {
-                    failures.push(format!("{}: primer {} site does not match after edit", path.display(), primer.name));
+                let run = three_prime_run(&back, primer, site);
+                if run < least.min(primer.seq.len()).min(site.span.len()) {
+                    failures.push(format!("{}: primer {} anneals only {run} bases at its 3' end after edit", path.display(), primer.name));
                 }
             }
         }

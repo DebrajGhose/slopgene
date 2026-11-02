@@ -201,6 +201,8 @@ New enzymes on the insert's cut carry over to a vector cut that used the same en
 The cut of a second insert keeps its own enzymes.
 New enzymes on a vector's cut carry over to the PCRs whose tails had the same enzymes, since a tail can carry any site, while a donor's cut keeps its own.
 `copy-out` and `cut-out` take any step of the map's lane, and switch the lane between a cut and a PCR with the same part and enzymes.
+On a vector's lane, whose cut takes a part out for the insert to replace, `copy-out` copies the rest of the plasmid round that part: the backbone the insert goes into.
+It is the way to open a vector whose enzymes cut it in the wrong places, or not at all.
 `primers --pair N` keeps pair N of the pairs `protocol run` lists, 1 being the best.
 `--fwd` and `--rev` give two primers of your own, written 5' to 3' with their tails, and `--clear` designs them anew on each run.
 `--tm` sets the melting temperature the design aims for, for the part of each primer that anneals, 60 °C unless set, and designs the primers anew at it, or with `--pair` keeps a pair designed at it.
@@ -241,7 +243,7 @@ A step id names all of that step's outputs, and `id#2` names its second output.
 |---|---|---|
 | `open` | `path`, or `document` (a `slopgene.document/1` object) | starts from a map |
 | `digest` | `enzymes`, `around` (a feature's name or a range) | cuts one molecule and lists its fragments in order along it |
-| `amplify` | `region` (a feature's name or a range), `forward_enzyme`, `reverse_enzyme`, `forward_primer`, `reverse_primer` | copies the region by PCR, with the enzymes' sites on the primers' 5' tails |
+| `amplify` | `region` (a feature's name or a range), `backbone`, `forward_enzyme`, `reverse_enzyme`, `forward_primer`, `reverse_primer`, `target_tm` | copies the region by PCR, with the enzymes' sites on the primers' 5' tails. With `backbone` true the primers point away from the region instead, so the PCR copies the rest of a circular map and leaves the region out for an insert to take its place |
 | `pick` | `index`, `size` with `tolerance`, `ends`, `contains`, `holds` (a range of the cut molecule), `largest`, `smallest` | keeps the one fragment that meets every criterion given |
 | `dephosphorylate` | none | removes both 5' phosphates of a linear fragment |
 | `flip` | none | turns a molecule end to end |
@@ -331,6 +333,20 @@ Sanger trace files (`.ab1` from Applied Biosystems instruments, `.scf` from the 
 Their bases carry qualities, and only the stretch the qualities keep is aligned: each base scores 0.05 minus its error probability, and the stretch whose scores add up highest is kept, which is Mott's trimming as phred does it.
 The result then has `read_trimmed` with `start`, `end`, `kept`, `of` and `mean_quality`, and `--no-trim` aligns every base instead.
 `slopgene info read.ab1 --json` shows the same under `trace`, with `mean_quality`, `has_signal` and `trimmed`, and `slopgene convert read.ab1 --to fastq` writes the bases with their qualities.
+
+| Task | Command |
+|---|---|
+| Draw a read's chromatogram | `slopgene chromatogram read.ab1 -o read.svg` |
+| Only the bases the quality keeps | `slopgene chromatogram read.ab1 --trimmed -o read.png` |
+| One stretch of it, wider | `slopgene chromatogram read.ab1 --range 180..260 --bases-per-row 20 -o peak.png` |
+
+`chromatogram` draws the four dye traces with the called bases over them, each base in its dye's colour, a bar over each base for its quality and a position under every tenth base.
+The bases the quality trimming leaves out are shaded, so a poor end is plain to see.
+The picture runs along the samples, as a sequencing machine's own viewer draws it, so a stretch that came out cramped or smeared looks that way here.
+`--bases-per-row` sets how many bases a row holds, `--width` and `--trace-height` its size, `--no-quality` leaves the bars out and `--dark` draws it on a dark background.
+A `.png` path writes a PNG at `--scale` pixels per point, and any other path writes an SVG.
+The JSON says what was drawn under `drawn`, with `has_signal` and `mean_quality`.
+A FASTQ read has no signal, so only its bases and their qualities are drawn.
 `verify` ranks every reference by the k-mers it shares with the read and aligns the read to the best one.
 `--top N` (3 by default) lists N candidates: the aligned best and N - 1 others under `runners_up`.
 

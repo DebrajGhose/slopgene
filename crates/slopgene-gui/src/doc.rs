@@ -71,6 +71,8 @@ pub enum View {
     Split,
     /// Sequences aligned to the document: the map and the aligned bases side by side.
     Alignment,
+    /// A sequencing read's four dye traces, with its called bases over them.
+    Chromatogram,
 }
 
 /// An enzyme and how often it cuts, for the enzymes panel.
@@ -108,6 +110,8 @@ pub struct DocTab {
     pub enzyme_set: String,
     /// Show only enzymes that cut once.
     pub unique_only: bool,
+    /// How the chromatogram view is being read, when the document is a sequencing read.
+    pub chromatogram: crate::chrom_view::ChromSettings,
     sites_cache: Option<SitesCache>,
     disk_mtime: Option<SystemTime>,
     last_disk_check: Instant,
@@ -133,7 +137,16 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 impl DocTab {
     pub fn new(doc: Document, path: Option<PathBuf>) -> DocTab {
         let disk_mtime = path.as_deref().and_then(mtime);
-        let view = if doc.is_circular() { View::Map } else { View::Split };
+        // A sequencing read opens on its chromatogram, which is what there is to look at; any
+        // other circular map opens on its map and a linear one on the split view.
+        let has_signal = doc.trace.as_ref().is_some_and(|t| t.channels.iter().any(|c| !c.is_empty()));
+        let view = if has_signal {
+            View::Chromatogram
+        } else if doc.is_circular() {
+            View::Map
+        } else {
+            View::Split
+        };
         DocTab {
             id: new_uid(),
             doc,
@@ -149,6 +162,7 @@ impl DocTab {
             view,
             enzyme_set: "common".into(),
             unique_only: true,
+            chromatogram: crate::chrom_view::ChromSettings::default(),
             sites_cache: None,
             disk_mtime,
             last_disk_check: Instant::now(),

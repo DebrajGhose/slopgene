@@ -2,6 +2,7 @@
 //! dialogs and the script console.
 
 use crate::align_view;
+use crate::chrom_view;
 use crate::doc::{DocTab, Saved, View, format_label};
 use crate::protocol_view::{self, ProtocolTab};
 use crate::record;
@@ -61,6 +62,7 @@ pub enum Action {
     ViewMap,
     ViewSequence,
     ViewSplit,
+    ViewChromatogram,
     ToggleDark,
     ToggleColors,
     ToggleComplement,
@@ -128,6 +130,7 @@ impl Action {
         Action::ViewMap,
         Action::ViewSequence,
         Action::ViewSplit,
+        Action::ViewChromatogram,
         Action::ToggleInspector,
         Action::ToggleConsole,
         Action::ToggleDark,
@@ -154,6 +157,7 @@ impl Action {
             Action::ViewMap
             | Action::ViewSequence
             | Action::ViewSplit
+            | Action::ViewChromatogram
             | Action::ToggleInspector
             | Action::ToggleConsole
             | Action::ToggleDark
@@ -186,6 +190,7 @@ impl Action {
             Action::ViewMap => "Show map",
             Action::ViewSequence => "Show sequence",
             Action::ViewSplit => "Show map and sequence",
+            Action::ViewChromatogram => "Chromatogram of a sequencing read",
             Action::ToggleDark => "Toggle dark mode",
             Action::ToggleColors => "Toggle file colours / palette colours",
             Action::ToggleComplement => "Toggle complementary strand",
@@ -890,6 +895,11 @@ impl SlopGeneApp {
                     };
                 }
             }
+            Action::ViewChromatogram => match self.tab() {
+                Some(t) if t.doc.trace.is_some() => t.view = View::Chromatogram,
+                Some(_) => self.note("this file is not a sequencing read, so it has no chromatogram"),
+                None => self.note("open a sequencing read first"),
+            },
             Action::ToggleDark => self.settings.dark = !self.settings.dark,
             Action::ToggleColors => {
                 self.settings.colors = if self.settings.colors == ColorMode::Palette { ColorMode::File } else { ColorMode::Palette };
@@ -1673,6 +1683,7 @@ impl eframe::App for SlopGeneApp {
                     let requests = align_view::show(ui, tab, &settings, &others);
                     alignment_requests = std::mem::take(&mut alignment_requests).and(requests);
                 }
+                View::Chromatogram => chrom_view::show(ui, tab, &settings),
             }
         });
         self.handle_alignment_requests(alignment_requests);
@@ -1880,6 +1891,15 @@ impl SlopGeneApp {
                                 actions.push(Action::AlignRead);
                             }
                             ui.add_space(6.0);
+                            // A read's chromatogram, offered only for a file that has one.
+                            if tab.doc.trace.is_some()
+                                && ui
+                                    .selectable_label(tab.view == View::Chromatogram, "Trace")
+                                    .on_hover_text("The read's four dye traces, with its called bases over them")
+                                    .clicked()
+                            {
+                                actions.push(Action::ViewChromatogram);
+                            }
                             for (view, label, action) in [
                                 (View::Split, "Split", Action::ViewSplit),
                                 (View::Sequence, "Sequence", Action::ViewSequence),

@@ -581,6 +581,17 @@ impl Trace {
         self.quality.len() == len && self.quality.iter().any(|&q| q > 0)
     }
 
+    /// Whether the file gave the signal of the dyes. A FASTQ read has qualities and no signal.
+    pub fn has_signal(&self) -> bool {
+        self.channels.iter().any(|c| !c.is_empty())
+    }
+
+    /// Whether quality trimming keeps base `ii`. Nothing is kept when no stretch of the read
+    /// scores above the cutoff, so an empty stretch keeps no base at all.
+    pub fn keeps(&self, ii: usize) -> bool {
+        !self.trimmed.is_empty() && ii >= self.trimmed.start && ii < self.trimmed.end
+    }
+
     /// The stretch of the `len` bases worth keeping, by Mott's trimming. Each base scores the
     /// cutoff minus its error probability, and the stretch whose scores add up highest is kept,
     /// so a run of good bases survives an occasional poor call while the poor ends go. The whole
