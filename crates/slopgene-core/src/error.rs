@@ -21,6 +21,10 @@ pub enum Error {
     /// The input is valid but uses something SlopGene does not handle yet.
     #[error("unsupported: {0}")]
     Unsupported(String),
+
+    /// A server could not be reached, or its answer could not be read.
+    #[error("{0}")]
+    Network(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

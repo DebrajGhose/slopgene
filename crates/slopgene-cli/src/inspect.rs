@@ -176,8 +176,14 @@ pub fn seq(
     };
     if translate_it {
         let code = GeneticCode::get(table_id).ok_or_else(|| anyhow::anyhow!("unknown genetic code {table_id}"))?;
-        let start = frame.clamp(1, 3) - 1;
-        let protein = translate(&bases[start.min(bases.len())..], code, false);
+        if !(1..=6).contains(&frame) {
+            anyhow::bail!("--frame is 1 to 6: 1 to 3 read along the sequence and 4 to 6 along its complement");
+        }
+        // Frames 4 to 6 read the other strand, which is the one frame set a reader of a PCR
+        // product or a sequencing read most often wants and which clamping used to swallow.
+        let reading = if frame > 3 { alphabet::revcomp(&bases) } else { bases.clone() };
+        let start = (frame - 1) % 3;
+        let protein = translate(&reading[start.min(reading.len())..], code, false);
         let protein = String::from_utf8_lossy(&protein).into_owned();
         value["protein"] = json!(protein);
         text = protein;
@@ -306,8 +312,60 @@ pub fn find(paths: &[String], recursive: bool, pattern: &str, mismatches: usize,
     Ok(Output::new(Value::Array(values), text))
 }
 
-pub fn orfs(path: &str, min_codons: usize, starts: &str, table_id: u32, one_strand: bool, with_protein: bool) -> Result<Output> {
-    let doc = load(&PathBuf::from(path))?;
+/// GC content along every file given, in windows of `window` bases taken every `step` bases, as
+/// one list in which each window names its file. `min` and `max` keep only the windows whose
+/// GC lies between them, in percent.
+pub fn gc(paths: &[String], recursive: bool, window: usize, step: usize, min: Option<f64>, max: Option<f64>) -> Result<Output> {
+    let paths = expand_paths(paths, recursive)?;
+    if window == 0 || step == 0 {
+        bail!("--window and --step must be at least 1");
+    }
+    let many = paths.len() > 1;
+    let mut values = Vec::new();
+    let mut text = String::new();
+    for (path, result) in load_many(&paths) {
+        for doc in result? {
+            if !doc.molecule.is_nucleic() {
+                bail!("{} is a protein, which has no GC content", doc.name);
+            }
+            let len = doc.len();
+            let overall = alphabet::gc_fraction(&doc.seq) * 100.0;
+            let mut rows = vec![vec!["range".into(), "GC".into()]];
+            let mut start = 0;
+            while start < len {
+                // A window through the origin of a circle, and cut short at the end of a line.
+                let end = if doc.is_circular() { start + window } else { (start + window).min(len) };
+                let span = Span::new(start, end).normalize(len);
+                let gc = alphabet::gc_fraction(&doc.subseq(span)) * 100.0;
+                start += step;
+                if min.is_some_and(|m| gc < m) || max.is_some_and(|m| gc > m) {
+                    continue;
+                }
+                let (a, b) = span.to_1based(len);
+                values.push(json!({ "path": path_text(&path), "document": doc.name, "start": a, "end": b, "gc": (gc * 10.0).round() / 10.0 }));
+                rows.push(vec![span.format(len), format!("{gc:.1}%")]);
+            }
+            if many {
+                text.push_str(&format!("== {} ({} bp, GC {overall:.1}%)\n", doc.name, thousands(len)));
+            } else {
+                text.push_str(&format!("GC {overall:.1}% over {} bp\n", thousands(len)));
+            }
+            if rows.len() == 1 {
+                text.push_str("no window within the limits\n");
+            } else {
+                text.push_str(&table(&rows));
+            }
+            if many {
+                text.push('\n');
+            }
+        }
+    }
+    Ok(Output::new(Value::Array(values), text.trim_end().to_string()))
+}
+
+/// Open reading frames of every file given, as one list in which each frame names its file.
+pub fn orfs(paths: &[String], recursive: bool, min_codons: usize, starts: &str, table_id: u32, one_strand: bool, with_protein: bool) -> Result<Output> {
+    let paths = expand_paths(paths, recursive)?;
     let starts = match starts.to_ascii_lowercase().as_str() {
         "atg" => StartCodons::Atg,
         "alt" | "alternative" => StartCodons::Alternative,
@@ -316,37 +374,55 @@ pub fn orfs(path: &str, min_codons: usize, starts: &str, table_id: u32, one_stra
     };
     let options = OrfOptions { min_codons, starts, genetic_code: table_id, both_strands: !one_strand };
     let code = GeneticCode::get(table_id).ok_or_else(|| anyhow::anyhow!("unknown genetic code {table_id}"))?;
-    let found = find_orfs(&doc.seq, doc.is_circular(), &options);
-    let seq_len = doc.len();
+    let many = paths.len() > 1;
     let mut values = Vec::new();
-    let mut rows = vec![vec!["#".into(), "range".into(), "strand".into(), "frame".into(), "codons".into(), "kDa".into()]];
-    for (ii, orf) in found.iter().enumerate() {
-        let mut coding = orf.span.extract(&doc.seq);
-        if orf.strand == Strand::Reverse {
-            coding = alphabet::revcomp(&coding);
+    let mut text = String::new();
+    for (path, result) in load_many(&paths) {
+        for doc in result? {
+            let found = find_orfs(&doc.seq, doc.is_circular(), &options);
+            let seq_len = doc.len();
+            let mut rows = vec![vec!["#".into(), "range".into(), "strand".into(), "frame".into(), "codons".into(), "kDa".into()]];
+            for (ii, orf) in found.iter().enumerate() {
+                let mut coding = orf.span.extract(&doc.seq);
+                if orf.strand == Strand::Reverse {
+                    coding = alphabet::revcomp(&coding);
+                }
+                let protein = translate(&coding, code, true);
+                let kda = stats::protein_mass(&protein) / 1000.0;
+                let (start, end) = orf.span.to_1based(seq_len);
+                let mut v = json!({
+                    "path": path_text(&path), "document": doc.name,
+                    "index": ii + 1, "start": start, "end": end, "strand": orf.strand.name(),
+                    "frame": orf.frame, "codons": orf.codons, "mass_kda": (kda * 100.0).round() / 100.0,
+                });
+                if with_protein {
+                    v["protein"] = json!(String::from_utf8_lossy(&protein));
+                }
+                values.push(v);
+                rows.push(vec![
+                    (ii + 1).to_string(),
+                    orf.span.format(seq_len),
+                    orf.strand.name().into(),
+                    orf.frame.to_string(),
+                    orf.codons.to_string(),
+                    format!("{kda:.1}"),
+                ]);
+            }
+            // With several files each list is headed by its document.
+            if many {
+                text.push_str(&format!("== {} ({} bp)\n", doc.name, seq_len));
+            }
+            if found.is_empty() {
+                text.push_str(&format!("no ORFs of at least {min_codons} codons\n"));
+            } else {
+                text.push_str(&table(&rows));
+            }
+            if many {
+                text.push('\n');
+            }
         }
-        let protein = translate(&coding, code, true);
-        let kda = stats::protein_mass(&protein) / 1000.0;
-        let (start, end) = orf.span.to_1based(seq_len);
-        let mut v = json!({
-            "index": ii + 1, "start": start, "end": end, "strand": orf.strand.name(),
-            "frame": orf.frame, "codons": orf.codons, "mass_kda": (kda * 100.0).round() / 100.0,
-        });
-        if with_protein {
-            v["protein"] = json!(String::from_utf8_lossy(&protein));
-        }
-        values.push(v);
-        rows.push(vec![
-            (ii + 1).to_string(),
-            orf.span.format(seq_len),
-            orf.strand.name().into(),
-            orf.frame.to_string(),
-            orf.codons.to_string(),
-            format!("{kda:.1}"),
-        ]);
     }
-    let text = if found.is_empty() { format!("no ORFs of at least {min_codons} codons") } else { table(&rows) };
-    Ok(Output::new(Value::Array(values), text))
+    Ok(Output::new(Value::Array(values), text.trim_end().to_string()))
 }
 
 pub fn translate_cmd(

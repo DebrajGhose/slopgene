@@ -52,6 +52,7 @@ pub fn restriction_clone(vector: &Document, insert: &Document, enzymes: &[&Enzym
 
     let mut products = Vec::new();
     for candidate in candidates {
+        let first = products.len();
         for reversed in [false, true] {
             let piece = if reversed { flipped(&candidate.doc) } else { candidate.doc.clone() };
             if !(ends_compatible(&backbone.doc, &piece) && ends_compatible(&piece, &backbone.doc)) {
@@ -77,6 +78,15 @@ pub fn restriction_clone(vector: &Document, insert: &Document, enzymes: &[&Enzym
             ];
             products.push(Product { doc: circle, notes });
         }
+        // A piece fits both ways round when its two ends are alike and match the backbone's.
+        // Both of its products then say so. Another piece of the same digest that also fits
+        // gives a product of its own rather than a second orientation. The note therefore
+        // belongs to the piece and not to the whole result.
+        if products.len() - first > 1 {
+            for p in &mut products[first..] {
+                p.notes.push("non-directional: the insert fits both ways round".into());
+            }
+        }
     }
     if products.is_empty() {
         return Err(Error::Invalid(format!(
@@ -84,11 +94,6 @@ pub fn restriction_clone(vector: &Document, insert: &Document, enzymes: &[&Enzym
             backbone.doc.ends.left.describe(),
             backbone.doc.ends.right.describe()
         )));
-    }
-    if products.len() > 1 {
-        for p in &mut products {
-            p.notes.push("non-directional: the insert fits both ways round".into());
-        }
     }
     Ok(products)
 }

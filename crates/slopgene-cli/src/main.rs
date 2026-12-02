@@ -7,11 +7,14 @@
 
 mod cloning_cmd;
 mod codon_cmd;
+mod contig_cmd;
+mod crispr_cmd;
 mod design_cmd;
 mod edit_cmd;
 mod enzyme_cmd;
 mod inspect;
 mod mutate_cmd;
+mod ncbi_cmd;
 mod protocol_cmd;
 mod render_cmd;
 mod update_cmd;
@@ -88,7 +91,7 @@ enum Command {
         /// NCBI genetic code for --translate.
         #[arg(long, default_value_t = 1)]
         table: u32,
-        /// Reading frame for --translate (1-3).
+        /// Reading frame for --translate: 1 to 3 along the sequence, 4 to 6 along its complement.
         #[arg(long, default_value_t = 1)]
         frame: usize,
     },
@@ -132,7 +135,8 @@ enum Command {
     },
     /// Find open reading frames.
     Orfs {
-        path: String,
+        #[command(flatten)]
+        files: Files,
         /// Minimum length in codons (SnapGene's default is 75).
         #[arg(long, default_value_t = 75)]
         min_codons: usize,
@@ -148,6 +152,23 @@ enum Command {
         /// Include each ORF's protein in the output.
         #[arg(long)]
         protein: bool,
+    },
+    /// GC content along sequences, in windows.
+    Gc {
+        #[command(flatten)]
+        files: Files,
+        /// Window length in bases.
+        #[arg(long, default_value_t = 100)]
+        window: usize,
+        /// Bases between the starts of windows.
+        #[arg(long, default_value_t = 50)]
+        step: usize,
+        /// Keep only windows with at least this GC, in percent.
+        #[arg(long)]
+        min: Option<f64>,
+        /// Keep only windows with at most this GC, in percent.
+        #[arg(long)]
+        max: Option<f64>,
     },
     /// Translate a feature, a region or a sequence, with mass and pI.
     Translate {
@@ -190,6 +211,30 @@ enum Command {
         #[arg(short, long)]
         output: Option<String>,
         /// Output folder (default: next to each input).
+        #[arg(long)]
+        out_dir: Option<String>,
+        /// Overwrite existing files.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Download records from NCBI by accession, as files to work on.
+    Fetch {
+        /// Accessions, such as U55762, NM_000546.6 or P04637.
+        #[arg(required = true)]
+        accessions: Vec<String>,
+        /// Only this stretch of each record, as a 1-based range such as 1000..2500.
+        #[arg(long)]
+        range: Option<String>,
+        /// The reverse complement of each record, or of the stretch.
+        #[arg(long)]
+        revcomp: bool,
+        /// Target format: dna, genbank, fasta or json (dna unless set).
+        #[arg(long)]
+        to: Option<String>,
+        /// Output file (one accession only).
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Output folder (the working folder unless set).
         #[arg(long)]
         out_dir: Option<String>,
         /// Overwrite existing files.
@@ -281,8 +326,11 @@ enum Command {
     DesignPrimers {
         path: String,
         /// Region to amplify, e.g. 120..980.
-        #[arg(long)]
-        range: String,
+        #[arg(long, required_unless_present = "feature")]
+        range: Option<String>,
+        /// Or the feature to amplify, by name.
+        #[arg(long, conflicts_with = "range")]
+        feature: Option<String>,
         /// Target Tm of the annealing part.
         #[arg(long, default_value_t = 60.0)]
         tm: f64,
@@ -320,6 +368,9 @@ enum Command {
         /// Draw a linear map even for circular sequences.
         #[arg(long)]
         linear: bool,
+        /// Plot the GC content along the map.
+        #[arg(long)]
+        gc: bool,
         /// Feature colours: palette (one calm colour per type) or file (the colours stored in the file).
         #[arg(long, default_value = "palette")]
         colors: String,
@@ -387,6 +438,69 @@ enum Command {
         /// Align every base of a trace or FASTQ read, not only the stretch its qualities keep.
         #[arg(long)]
         no_trim: bool,
+    },
+    /// Guide RNAs a CRISPR nuclease could use on a map, with every other place each could cut
+    Crispr {
+        /// The map to find guides in
+        path: Option<String>,
+        /// The nuclease (SpCas9, SaCas9, Cas12a and so on)
+        #[arg(short, long, default_value = "SpCas9")]
+        nuclease: String,
+        /// Only guides that cut inside this stretch, e.g. 1200..1950
+        #[arg(long)]
+        range: Option<String>,
+        /// Only guides that cut inside this feature
+        #[arg(long)]
+        feature: Option<String>,
+        /// Other files to look for off-target sites in, besides the map itself
+        #[arg(long, num_args = 1..)]
+        against: Vec<String>,
+        /// Look in subfolders of any folder given to --against
+        #[arg(short, long)]
+        recursive: bool,
+        /// How many bases may differ before a place stops counting as an off-target
+        #[arg(long, default_value_t = 3)]
+        max_mismatches: usize,
+        /// Show at most this many guides, best first (0 for all)
+        #[arg(long, default_value_t = 20)]
+        max: usize,
+        /// Leave out guides with a warning or any other place they could cut
+        #[arg(long)]
+        clean: bool,
+        /// List the nucleases this knows instead
+        #[arg(long)]
+        nucleases: bool,
+    },
+    /// Assemble overlapping reads into contigs and write what they agree on
+    Contigs {
+        /// The read files (.ab1, .scf, .fastq, GenBank, FASTA), or folders of them
+        #[command(flatten)]
+        reads: Files,
+        /// The least two reads must overlap, in bases
+        #[arg(long, default_value_t = 25)]
+        min_overlap: usize,
+        /// The least of that overlap that must match, from 0 to 1
+        #[arg(long, default_value_t = 0.9)]
+        min_identity: f64,
+        /// Keep each read's poor ends instead of trimming them by quality
+        #[arg(long)]
+        no_trim: bool,
+        /// Close a contig whose two ends overlap into a circle, which is what reads right round
+        /// a plasmid make. The overlap is reported either way
+        #[arg(long)]
+        circular: bool,
+        /// A name for the contig
+        #[arg(long)]
+        name: Option<String>,
+        /// Write the consensus here (several contigs get _1, _2 before the extension)
+        #[arg(short, long)]
+        output: Option<String>,
+        /// The format to write in (dna, genbank, fasta, fastq, json)
+        #[arg(long)]
+        to: Option<String>,
+        /// Replace the output file if it is already there
+        #[arg(long)]
+        force: bool,
     },
     /// Match each read to its best reference among many, align, and report the verdicts.
     Verify {
@@ -991,7 +1105,10 @@ fn run(command: Command) -> anyhow::Result<Output> {
         Command::Find { pattern, files, mismatches, protein, one_strand, table } => {
             inspect::find(&files.paths, files.recursive, &pattern, mismatches, protein, one_strand, table)
         }
-        Command::Orfs { path, min_codons, starts, table, one_strand, protein } => inspect::orfs(&path, min_codons, &starts, table, one_strand, protein),
+        Command::Orfs { files, min_codons, starts, table, one_strand, protein } => {
+            inspect::orfs(&files.paths, files.recursive, min_codons, &starts, table, one_strand, protein)
+        }
+        Command::Gc { files, window, step, min, max } => inspect::gc(&files.paths, files.recursive, window, step, min, max),
         Command::Translate { path, seq, range, feature, table, frame, to_stop } => {
             inspect::translate_cmd(path.as_deref(), seq.as_deref(), range.as_deref(), feature.as_deref(), table, frame, to_stop)
         }
@@ -1037,11 +1154,11 @@ fn run(command: Command) -> anyhow::Result<Output> {
             design_cmd::tm(&seqs, TmConditions { monovalent_mm: na, magnesium_mm: mg, dntp_mm: dntp, oligo_nm: oligo })
         }
         Command::Pcr { template, fwd, rev, output, min_tm, strict } => design_cmd::pcr_cmd(&template, &fwd, &rev, output.as_deref(), min_tm, strict),
-        Command::DesignPrimers { path, range, tm, fwd_tail, rev_tail, add, output } => {
-            design_cmd::design_primers(&path, &range, tm, &fwd_tail, &rev_tail, add, output.as_deref())
+        Command::DesignPrimers { path, range, feature, tm, fwd_tail, rev_tail, add, output } => {
+            design_cmd::design_primers(&path, range.as_deref(), feature.as_deref(), tm, &fwd_tail, &rev_tail, add, output.as_deref())
         }
-        Command::Render { path, output, width, height, enzymes, dark, scale, font_size, linear, colors } => {
-            render_cmd::run(&path, output.as_deref(), width, height, &enzymes, dark, scale, font_size, linear, &colors)
+        Command::Render { path, output, width, height, enzymes, dark, scale, font_size, linear, gc, colors } => {
+            render_cmd::run(&path, output.as_deref(), width, height, &enzymes, dark, scale, font_size, linear, gc, &colors)
         }
         Command::Chromatogram { path, output, width, trace_height, bases_per_row, range, trimmed, dark, scale, font_size, no_quality } => {
             render_cmd::chromatogram(&render_cmd::ChromatogramPlan {
@@ -1057,6 +1174,9 @@ fn run(command: Command) -> anyhow::Result<Output> {
                 font_size,
                 quality: !no_quality,
             })
+        }
+        Command::Fetch { accessions, range, revcomp, to, output, out_dir, force } => {
+            ncbi_cmd::fetch(&accessions, range.as_deref(), revcomp, to.as_deref(), output.as_deref(), out_dir.as_deref(), force)
         }
         Command::Guide => Ok(Output::new(serde_json::json!({ "guide": GUIDE }), GUIDE)),
         Command::Update { install } => update_cmd::update(install),
@@ -1160,6 +1280,39 @@ fn run(command: Command) -> anyhow::Result<Output> {
         Command::Annotate { files, library, min_identity, min_length, output, in_place, save_library } => {
             cloning_cmd::annotate(&files.paths, files.recursive, &library, min_identity, min_length, output.as_deref(), in_place, save_library.as_deref())
         }
+        Command::Crispr { path, nuclease, range, feature, against, recursive, max_mismatches, max, clean, nucleases } => {
+            if nucleases {
+                crispr_cmd::nucleases()
+            } else {
+                let path = path.ok_or_else(|| anyhow::anyhow!("give a map to find guides in, or --nucleases"))?;
+                crispr_cmd::crispr(&crispr_cmd::CrisprPlan {
+                    path: &path,
+                    nuclease: &nuclease,
+                    range: range.as_deref(),
+                    feature: feature.as_deref(),
+                    against: &against,
+                    recursive,
+                    max_mismatches,
+                    max,
+                    clean_only: clean,
+                })
+            }
+        }
+        Command::Contigs { reads, min_overlap, min_identity, no_trim, circular, name, output, to, force } => {
+            let format = to.as_deref().map(util::parse_format).transpose()?;
+            contig_cmd::contigs(&contig_cmd::ContigPlan {
+                reads: &reads.paths,
+                recursive: reads.recursive,
+                min_overlap,
+                min_identity,
+                no_trim,
+                circular,
+                name: name.as_deref(),
+                output: output.as_deref(),
+                format,
+                force,
+            })
+        }
         Command::Verify { reads, refs, recursive, top, no_trim } => verify_cmd::verify(&reads, &refs, recursive, top, !no_trim),
         Command::Run { .. } => unreachable!("handled in main"),
     }
@@ -1200,6 +1353,16 @@ fn run_script(script: Option<String>, code: Option<String>, args: Vec<String>, a
 }
 
 fn main() {
+    // Building the command tree takes a large stack in a debug build, more than the main thread
+    // of a Windows program has, so the whole run goes on a thread with room to spare.
+    let worker = std::thread::Builder::new().stack_size(64 << 20).spawn(run_cli).expect("could not start the thread that runs the command");
+    if worker.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+/// Parse the command line, run the command and print its output.
+fn run_cli() {
     let cli = Cli::parse();
     let mode = if cli.json {
         Mode::Json

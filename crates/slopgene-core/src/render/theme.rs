@@ -70,6 +70,9 @@ pub struct Theme {
     /// The pieces of a protocol that go on into the product, and those left over.
     pub kept: Rgba,
     pub left_over: Rgba,
+    /// GC content above and below half, on a GC plot.
+    pub gc_high: Rgba,
+    pub gc_low: Rgba,
 }
 
 impl Theme {
@@ -91,6 +94,8 @@ impl Theme {
             missing: MISSING,
             kept: KEPT,
             left_over: LEFT_OVER,
+            gc_high: AZURE,
+            gc_low: GOLD,
         }
     }
 
@@ -114,6 +119,8 @@ impl Theme {
             kept: Rgba::rgb(0x5C, 0xC8, 0x82),
             // Darker than the backbone grey, which is the dark theme's way of fading a piece out.
             left_over: Rgba::rgb(0x5E, 0x60, 0x66),
+            gc_high: Rgba::rgb(0x4F, 0xB3, 0xE8),
+            gc_low: Rgba::rgb(0xF2, 0xC2, 0x5A),
         }
     }
 }

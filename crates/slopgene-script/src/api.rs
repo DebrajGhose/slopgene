@@ -44,6 +44,12 @@ pub const API: &[ApiEntry] = &[
     entry(FILES, "mkdir(path)", "Create a folder and any missing parent folders."),
     entry(OPENING, "open(path) -> Doc", "Open a SnapGene, GenBank, FASTA, FASTQ, trace (.ab1, .scf) or JSON file (the first record when it holds several)."),
     entry(OPENING, "open_all(path) -> [Doc]", "Every record in a file."),
+    entry(OPENING, "fetch(accession) -> Doc", "A record from NCBI by accession, such as \"U55762\" or \"P04637\", with its features."),
+    entry(
+        OPENING,
+        "fetch(accession, options) -> Doc",
+        "The same with options: `range` (a 1-based range such as \"1000..2500\") for a stretch of the record, and `revcomp` for the reverse complement.",
+    ),
     entry(OPENING, "new_dna(name, seq) -> Doc", "A new linear DNA document."),
     entry(OPENING, "new_dna(name, seq, topology) -> Doc", "A new DNA document that is \"linear\" or \"circular\"."),
     entry(OPENING, "from_json(text) -> Doc", "A document from SlopGene document JSON, the format `to_json` writes."),
@@ -104,7 +110,31 @@ pub const API: &[ApiEntry] = &[
     entry(SAVING, "doc.save(path) -> string", "Write to a file in the format its extension names (.dna, .gbk, .fasta or .json)."),
     entry(SAVING, "doc.save(path, format) -> string", "Write in a named format: \"dna\", \"genbank\", \"fasta\" or \"json\"."),
     entry(SAVING, "doc.render(path) -> string", "Draw the map as SVG, or as PNG when the path ends in .png."),
-    entry(SAVING, "doc.render(path, options) -> string", "Draw the map with options for width, height, enzymes, dark and colors."),
+    entry(
+        SAVING,
+        "doc.render(path, options) -> string",
+        "Draw the map with options for width, height, enzymes, dark, colors and gc (true plots the GC content along the map).",
+    ),
+    entry(
+        ANALYSIS,
+        "doc.crispr() -> [map]",
+        "The guide RNAs SpCas9 could use, each with its spacer, PAM, position, strand, cut, GC, the features it cuts inside, how many other places it could cut and what is wrong with it. No efficiency score is given, since the published ones are trained models.",
+    ),
+    entry(
+        ANALYSIS,
+        "doc.crispr(options) -> [map]",
+        "The same, with the options nuclease, feature or start and end to cut inside, max_mismatches, and against (a list of documents to look for other sites in).",
+    ),
+    entry(
+        ANALYSIS,
+        "contigs(reads) -> map",
+        "Lay overlapping reads over one another and return what they agree on: contigs, each with its consensus document, the reads placed in it and the bases they disagree on, and unplaced for the reads that joined nothing.",
+    ),
+    entry(
+        ANALYSIS,
+        "contigs(reads, options) -> map",
+        "The same, with the options min_overlap, min_identity, trim, name and circular (close a contig whose two ends overlap).",
+    ),
     entry(SAVING, "doc.chromatogram(path) -> string", "Draw a sequencing read's chromatogram as SVG, or as PNG when the path ends in .png."),
     entry(
         SAVING,
@@ -133,6 +163,11 @@ pub const API: &[ApiEntry] = &[
     entry(ANALYSIS, "doc.find(pattern) -> [map]", "Matches of a DNA motif on both strands, as maps with start, end, strand and mismatches."),
     entry(ANALYSIS, "doc.find(pattern, mismatches) -> [map]", "Matches of a DNA motif with up to this many mismatched bases."),
     entry(ANALYSIS, "doc.find_protein(motif) -> [map]", "Matches of a protein motif in all six reading frames."),
+    entry(
+        ANALYSIS,
+        "doc.gc_windows(window, step) -> [map]",
+        "GC content in percent of each window of `window` bases taken every `step` bases, as maps with start, end and gc.",
+    ),
     entry(ANALYSIS, "doc.orfs() -> [map]", "Open reading frames of at least 75 codons, as maps with start, end, strand, frame and codons."),
     entry(ANALYSIS, "doc.orfs(min_codons) -> [map]", "Open reading frames of at least this many codons."),
     entry(

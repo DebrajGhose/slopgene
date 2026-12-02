@@ -224,8 +224,9 @@ pub struct OpenParams {
 pub struct DigestParams {
     pub enzymes: Vec<String>,
     /// The part of the molecule the cut frees or removes: a feature's name, or a 1-based range
-    /// such as "389..1108". The run says which piece holds it, and warns when an enzyme cuts
-    /// inside it.
+    /// such as "389..1108". The run says which piece holds it. It warns when an enzyme cuts
+    /// inside a part the cut frees, and when the largest piece keeps all of a part the cut is
+    /// there to remove.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub around: Option<String>,
 }
@@ -2133,7 +2134,10 @@ pub fn run(protocol: &Protocol, loader: &dyn Loader, db: &EnzymeDb) -> Run {
                 Gathered::Problem(issue) => result.fail(issue),
                 Gathered::Inputs(groups) => {
                     result.inputs = groups.iter().flatten().cloned().collect();
-                    run_action(step, groups, &mut result, loader, db);
+                    // A cut that takes a part out for an insert to replace is judged the other
+                    // way round from one that frees a part, so the role goes with the step.
+                    let role = part_role(protocol, &step.id);
+                    run_action(step, groups, &mut result, loader, db, role);
                 }
             }
         }
@@ -2193,12 +2197,12 @@ fn single(step: &Step, groups: &[Vec<Piece>]) -> std::result::Result<Piece, Issu
 }
 
 /// Run one step on its gathered inputs, filling in `result`.
-fn run_action(step: &Step, groups: Vec<Vec<Piece>>, result: &mut StepRun, loader: &dyn Loader, db: &EnzymeDb) {
+fn run_action(step: &Step, groups: Vec<Vec<Piece>>, result: &mut StepRun, loader: &dyn Loader, db: &EnzymeDb, role: Option<PartRole>) {
     // Notes call a molecule by the reference that brought it, such as "backbone".
     let label = step.inputs.join(", ");
     let outcome = match &step.action {
         Action::Open(params) => open(params, loader, result),
-        Action::Digest(params) => single(step, &groups).and_then(|m| run_digest(&m, params, db, result)),
+        Action::Digest(params) => single(step, &groups).and_then(|m| run_digest(&m, params, role, db, result)),
         Action::Amplify(params) => single(step, &groups).and_then(|m| run_amplify(&m, params, &step.id, db, result)),
         Action::Pick(params) => pick(&groups.concat(), params, result),
         Action::Dephosphorylate(_) => single(step, &groups).and_then(|m| dephosphorylate(&m, &label, result)),
@@ -2228,8 +2232,9 @@ fn open(params: &OpenParams, loader: &dyn Loader, result: &mut StepRun) -> std::
 }
 
 /// A `digest` step: every fragment, in order along the molecule. A digest that names no enzymes
-/// yet waits for them, and says where its part lies so a picture can show it already.
-fn run_digest(input: &Piece, params: &DigestParams, db: &EnzymeDb, result: &mut StepRun) -> std::result::Result<(), Issue> {
+/// yet waits for them, and says where its part lies so a picture can show it already. `role`
+/// says whether the part is freed to be kept or taken out to be replaced.
+fn run_digest(input: &Piece, params: &DigestParams, role: Option<PartRole>, db: &EnzymeDb, result: &mut StepRun) -> std::result::Result<(), Issue> {
     let (len, circular) = (input.doc.len(), input.doc.is_circular());
     // The part the cut is about, found on the molecule before anything is cut.
     let region = match &params.around {
@@ -2307,24 +2312,39 @@ fn run_digest(input: &Piece, params: &DigestParams, db: &EnzymeDb, result: &mut 
     let sizes: Vec<String> = result.outputs.iter().map(|m| thousands(m.doc.len())).collect();
     result.notes.push(format!("{} fragment(s): {} bp", result.outputs.len(), sizes.join(", ")));
 
-    // Which piece holds the part, and which enzymes cut inside it.
+    // Which piece holds the part, and which enzymes cut inside it. A cut that frees a part to
+    // keep must not split it. A cut that takes a part out for an insert to replace may well cut
+    // inside it, as the sites of a cloning site do. The trouble there is the other way round:
+    // enzymes that cut so far from the part that the largest piece, the backbone, keeps all of it.
     if let Some((part, region)) = region {
+        let replaces = role == Some(PartRole::Replace);
         let mut inside: Vec<&str> = Vec::new();
         for site in &cut.sites {
             if site.cuts.iter().any(|c| cuts_inside(region, c.pos, len)) && !inside.contains(&site.enzyme.as_str()) {
                 inside.push(&site.enzyme);
             }
         }
-        for name in inside {
-            result.warnings.push(
-                Issue::new("digest.cuts_part", format!("{name} cuts inside {part}, so the cut splits {part} in two"))
-                    .fix(format!("choose enzymes that cut outside {part}")),
-            );
+        if !replaces {
+            for name in inside {
+                result.warnings.push(
+                    Issue::new("digest.cuts_part", format!("{name} cuts inside {part}, so the cut splits {part} in two"))
+                        .fix(format!("choose enzymes that cut outside {part}")),
+                );
+            }
         }
         result.findings.holder = result.outputs.iter().position(|p| p.holds(region));
-        match result.findings.holder {
-            Some(ii) => result.notes.push(format!("{part} is on fragment {} ({} bp)", ii + 1, thousands(result.outputs[ii].doc.len()))),
-            None => result.notes.push(format!("no fragment holds all of {part}")),
+        let largest = result.outputs.iter().enumerate().max_by_key(|(_, p)| p.doc.len()).map(|(ii, _)| ii);
+        match (result.findings.holder, replaces) {
+            (Some(ii), true) if Some(ii) == largest => {
+                result.notes.push(format!("{part} is on fragment {} ({} bp), the largest", ii + 1, thousands(result.outputs[ii].doc.len())));
+                result.warnings.push(
+                    Issue::new("digest.keeps_part", format!("{names} cut outside {part}, so the largest piece keeps all of it"))
+                        .fix(format!("choose enzymes that cut inside {part}, or one on each side of it")),
+                );
+            }
+            (Some(ii), _) => result.notes.push(format!("{part} is on fragment {} ({} bp)", ii + 1, thousands(result.outputs[ii].doc.len()))),
+            (None, true) => result.notes.push(format!("the cut takes {part} out")),
+            (None, false) => result.notes.push(format!("no fragment holds all of {part}")),
         }
     }
     Ok(())
@@ -4187,6 +4207,28 @@ mod tests {
         let warning = cut.warnings.iter().find(|w| w.code == "digest.cuts_part").expect("KpnI cuts geneX");
         assert!(warning.message.contains("KpnI cuts inside geneX"), "{}", warning.message);
         assert_eq!(cut.findings.holder, None, "no piece holds all of geneX");
+    }
+
+    #[test]
+    fn a_cut_that_takes_a_part_out_may_cut_inside_it() {
+        // The BglII site of the vector lies inside the stretch the insert replaces, and its EcoRI
+        // site at the edge of that stretch. Cutting inside a part that goes is the point, so
+        // nothing warns, and the note says the part is taken out.
+        let mut replaced = template();
+        replaced.replace = Some("1001..1100".into());
+        let protocol = Protocol::restriction_cloning(&replaced);
+        let ran = run(&protocol, &maps(), EnzymeDb::builtin());
+        let cut = ran.step("cut_vector").unwrap();
+        assert!(cut.warnings.iter().all(|w| w.code != "digest.cuts_part"), "{:?}", cut.warnings);
+        assert!(cut.notes.iter().any(|n| n == "the cut takes 1001..1100 out"), "{:?}", cut.notes);
+        // A part the enzymes cut nowhere near stays on the backbone, which is worth a warning.
+        replaced.replace = Some("2001..2200".into());
+        let protocol = Protocol::restriction_cloning(&replaced);
+        let ran = run(&protocol, &maps(), EnzymeDb::builtin());
+        let cut = ran.step("cut_vector").unwrap();
+        let warning = cut.warnings.iter().find(|w| w.code == "digest.keeps_part").expect("the backbone keeps the part");
+        assert!(warning.message.ends_with("so the largest piece keeps all of it"), "{}", warning.message);
+        assert!(cut.warnings.iter().all(|w| w.code != "digest.cuts_part"), "{:?}", cut.warnings);
     }
 
     #[test]

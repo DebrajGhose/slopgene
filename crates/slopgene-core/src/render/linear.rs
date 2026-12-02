@@ -110,9 +110,12 @@ pub fn render(doc: &Document, options: &MapOptions, measure: &dyn TextMeasure) -
     let upper_h = upper_lanes as f32 * lane_pitch;
     let backbone_y = enzymes_top + enzymes_h + upper_h + thickness + 6.0;
     let lower_h = lower_lanes as f32 * lane_pitch;
-    let tracks_top = backbone_y + thickness / 2.0 + lower_h + 8.0;
+    // A GC plot takes a track under the features, above the aligned sequences.
+    let gc_top = backbone_y + thickness / 2.0 + lower_h + 8.0;
+    let gc_h = if options.gc_plot { font * 3.2 } else { 0.0 };
+    let tracks_top = gc_top + gc_h;
     let tracks_h = if options.alignments.is_empty() { 0.0 } else { 8.0 + options.alignments.len() as f32 * TRACK_PITCH + label_row_count as f32 * line };
-    let ruler_y = backbone_y + thickness / 2.0 + lower_h + tracks_h + font * 1.2;
+    let ruler_y = backbone_y + thickness / 2.0 + lower_h + gc_h + tracks_h + font * 1.2;
     let height = (ruler_y + font * 2.6).max(options.height.min(ruler_y + font * 2.6));
     let mut scene = Scene::new(width, height, theme.background);
 
@@ -203,6 +206,42 @@ pub fn render(doc: &Document, options: &MapOptions, measure: &dyn TextMeasure) -
                 scene.push(Shape::Polyline { points: vec![[x0, y], [x1, y]], color: theme.primer, width: 2.5 }, Tag::Primer(primer.uid));
             }
         }
+    }
+
+    // GC content as a track under the features: a bar for each pixel column, up from the middle
+    // of the track where GC is above half and down where it is below.
+    if options.gc_plot {
+        let columns = ((width - 2.0 * margin).max(1.0)) as usize;
+        let values = super::gc_samples(&doc.seq, doc.is_circular(), columns);
+        let mid = gc_top + gc_h / 2.0;
+        let half = gc_h / 2.0 - 2.0;
+        for (k, value) in values.iter().enumerate() {
+            let x0 = margin + k as f32;
+            let reach = (value - 0.5) * 2.0 * half;
+            if reach.abs() < 0.2 {
+                continue;
+            }
+            let color = if *value >= 0.5 { theme.gc_high } else { theme.gc_low };
+            let points = vec![[x0, mid], [x0 + 1.0, mid], [x0 + 1.0, mid - reach], [x0, mid - reach]];
+            scene.push(Shape::Polygon { points, fill: color, stroke: None }, Tag::None);
+        }
+        scene.push(Shape::Polyline { points: vec![[x_of(0.0), mid], [x_of(seq_len as f64), mid]], color: theme.faint, width: 1.0 }, Tag::None);
+        scene.push(
+            Shape::Text { pos: [margin - 4.0, mid], text: "GC".into(), size: font * 0.85, color: theme.muted, anchor: Anchor::End, bold: false },
+            Tag::None,
+        );
+        let legend = format!("{} bp windows, up above 50%", crate::stats::map_gc_window(seq_len));
+        scene.push(
+            Shape::Text {
+                pos: [x_of(seq_len as f64), gc_top + font * 0.6],
+                text: legend,
+                size: font * 0.8,
+                color: theme.faint,
+                anchor: Anchor::End,
+                bold: false,
+            },
+            Tag::None,
+        );
     }
 
     // Enzyme ticks with leaders up to their label rows. A chosen cut is drawn in the accent colour

@@ -33,7 +33,8 @@ In text mode the error goes to standard error.
 | Protein of a CDS | `slopgene translate pUC19.dna --feature AmpR --json` |
 | Features of a type | `slopgene features "lab/*.dna" --type CDS --json` |
 | Primers with Tm and warnings | `slopgene primers construct.dna --json` |
-| Open reading frames | `slopgene orfs construct.dna --min-codons 100 --json` |
+| Open reading frames | `slopgene orfs "lab/*.dna" --min-codons 100 --jsonl` |
+| GC content along a sequence | `slopgene gc plasmid.dna --window 100 --step 50 --max 35` |
 | Motif search, with mismatches | `slopgene find GGTCTC lab/ -r --mismatches 1 --json` |
 | Protein motif in six frames | `slopgene find DYKDDDDK construct.dna --protein` |
 
@@ -74,6 +75,7 @@ To use a newer REBASE release, run `slopgene enzymes import-rebase` and point th
 | Simulate a PCR | `slopgene pcr template.dna --fwd ATGGTG... --rev TTACTT... -o product.dna` |
 | Use primers stored in the file | `slopgene pcr template.dna --fwd "M13 fwd" --rev "M13 rev"` |
 | Design primers for a region | `slopgene design-primers template.dna --range 120..980 --fwd-tail GGTCTCA` |
+| Design primers for a feature | `slopgene design-primers template.dna --feature GFP` |
 
 Melting temperatures and primer checks follow Primer3.
 Tm is SantaLucia's (1998) nearest-neighbour model with Primer3's salt correction, at Primer3's default conditions: 50 mM monovalent salt, 1.5 mM Mg2+, 0.6 mM dNTPs and 50 nM oligo.
@@ -250,7 +252,9 @@ A step id names all of that step's outputs, and `id#2` names its second output.
 | `ligate` | `circular` (true unless set), `orientations` | joins its inputs in order and closes the product into a circle |
 
 A digest's `around` names the part of the molecule the cut is about.
-The run says which fragment holds that part, and warns when an enzyme cuts inside it.
+The run says which fragment holds that part.
+It warns when an enzyme cuts inside a part the cut frees for an insert.
+A part the insert replaces is meant to be cut inside, so there the warning is the other way round: the enzymes cut so far from it that the largest piece keeps all of it.
 A pick's `contains` matches the fragment that carries the most of the named feature, so a few of its bases in another fragment's overhang do not count.
 A digest without enzymes waits for them.
 A PCR without a region waits for it.
@@ -309,7 +313,8 @@ Positions count from 1.
 | `ends.incompatible` | two ends that should join do not pair |
 | `ends.no_phosphate` | neither end of a junction has a 5' phosphate |
 | `digest.no_cut` | the enzymes do not cut the molecule (the fixes name enzymes that cut it once) |
-| `digest.cuts_part` | a warning: an enzyme cuts inside the digest's part |
+| `digest.cuts_part` | a warning: an enzyme cuts inside a part the cut frees |
+| `digest.keeps_part` | a warning: the enzymes cut outside a part the insert replaces, so the largest piece keeps all of it |
 | `digest.no_part` | a warning: the digest's part names no feature or range of the molecule |
 | `digest.blocked` | a warning: methylation blocks a site, so it is not cut (the fix suggests a PCR copy, which is unmethylated) |
 | `digest.impaired` | a warning: methylation impairs a site's cut, or may block it |
@@ -326,6 +331,8 @@ Positions count from 1.
 | See the aligned bases too | `slopgene align map.dna read.gbk --show` |
 | Draw the map with the read's differences | `slopgene align map.dna read.gbk --map read.svg` |
 | Match many reads to many maps | `slopgene verify "results/*.gbk" --refs maps/ -r --jsonl` |
+| Join overlapping reads into one sequence | `slopgene contigs "reads/*.ab1" -o contig.dna` |
+| Join reads that went right round a plasmid | `slopgene contigs "reads/*.ab1" --circular -o plasmid.dna` |
 
 Reads can be whole-plasmid results (GenBank, FASTA, SnapGene) or Sanger reads.
 They align in either orientation and through the origin of a circular map.
@@ -333,6 +340,14 @@ Sanger trace files (`.ab1` from Applied Biosystems instruments, `.scf` from the 
 Their bases carry qualities, and only the stretch the qualities keep is aligned: each base scores 0.05 minus its error probability, and the stretch whose scores add up highest is kept, which is Mott's trimming as phred does it.
 The result then has `read_trimmed` with `start`, `end`, `kept`, `of` and `mean_quality`, and `--no-trim` aligns every base instead.
 `slopgene info read.ab1 --json` shows the same under `trace`, with `mean_quality`, `has_signal` and `trimmed`, and `slopgene convert read.ab1 --to fastq` writes the bases with their qualities.
+
+`contigs` lays overlapping reads over one another and writes the sequence they agree on, which is how a plasmid read from several primers becomes one sequence to compare with its map.
+Each read is placed by its own alignment, so a read that came back reverse-complemented is turned round and an indel in one read does not shift the rest of it.
+Every base of the consensus is settled by a vote among the reads covering it, weighted by the quality of each call, and its own quality is what the agreeing reads add up to less the reads against it, so the consensus can be trimmed and aligned like any other read.
+Bases the reads disagree on are listed rather than hidden, under `disagreements` with the votes for each, because a disagreement between two reads of one template is the thing worth looking at.
+`--min-overlap` (25) and `--min-identity` (0.9) set how much two reads must share before they join, and an overlap shorter than 15 bases cannot be found at all.
+Reads of two different molecules come back as two contigs, and a read that joined nothing is named under `unplaced`.
+`-o` writes the consensus, with `_1` and `_2` before the extension when there is more than one contig.
 
 | Task | Command |
 |---|---|
@@ -410,6 +425,26 @@ Each difference has `type` (`substitution`, `insertion` or `deletion`), `positio
 `homopolymer` is true for an insertion or deletion of one repeated base inside a run of four or more of that base.
 Such indels are the usual nanopore sequencing error, so they deserve caution before a clone is rejected.
 
+## CRISPR guides
+
+| Task | Command |
+|---|---|
+| Guides a nuclease could use | `slopgene crispr pGFP.dna --feature GFP` |
+| Only guides that cut nowhere else | `slopgene crispr pGFP.dna --feature GFP --clean` |
+| Check them against other maps too | `slopgene crispr pGFP.dna --feature GFP --against genome/ -r` |
+| The nucleases it knows | `slopgene crispr --nucleases` |
+
+`crispr` finds every place the nuclease's PAM occurs, on both strands, and lists the protospacer beside each one.
+It reports the spacer, the PAM, the strand, where the enzyme cuts, the GC of the spacer, the features the cut falls inside, and every other place in the sequences given that the same guide could also cut, counted by how many bases differ.
+A place only counts when a PAM sits beside it, since without one the nuclease never cuts.
+Warnings cover the two things that are agreed on: a GC outside 40 to 80%, and a run of four Ts, which ends a U6 transcript before the guide is finished.
+`--range` or `--feature` keeps only the guides that cut inside a stretch, `--against` searches other files for off-target sites, and `--clean` leaves out any guide with a warning or another place it could cut.
+The cut is given the way a map labels an enzyme's cut, as the number of bases before it.
+
+It gives **no on-target efficiency score**.
+The published scores are trained models whose coefficients have to be reproduced exactly to mean anything, and a guessed number would reorder the list invisibly.
+Rank by the off-target counts and the warnings, and take a trained score from a tool that carries the real coefficients when you need one.
+
 ## Annotating
 
 | Task | Command |
@@ -470,6 +505,25 @@ A replacement of the same length is a point mutation, and nothing moves.
 Feature names are matched exactly and without regard to case.
 Use `#N` to pick the Nth feature when names repeat.
 
+## Importing from NCBI
+
+| Task | Command |
+|---|---|
+| A GenBank record as a `.dna` file | `slopgene fetch U55762` |
+| Part of a record, reverse-complemented, as GenBank | `slopgene fetch NC_000913.3 --range 1000..2500 --revcomp --to genbank` |
+| Several records into a folder | `slopgene fetch L09137 J01749 --out-dir vectors/` |
+| A protein | `slopgene fetch P04637` |
+
+`fetch` asks NCBI's E-utilities for the record and reads the GenBank or GenPept text they answer with, so the file holds the record's features, description and references.
+A nucleotide record is looked for first, unless the accession is shaped like a protein's (RefSeq `NP_` or `XP_`, three letters and five digits, or a UniProt accession), and the other database is tried when the first has no such record.
+The file is named after the accession and its version, such as `U55762.1.dna`, with the range and `_rc` added when a stretch or the reverse complement was fetched.
+A bare number is refused rather than fetched: a GI number or a Gene ID names a different thing from an accession, and NCBI answers a GI with a real record, so fetching one would hand back a molecule nobody asked for.
+A 429 or a 5xx from NCBI is reported as NCBI being busy or unwell, not as a record that does not exist, since the two call for opposite responses.
+`NCBI_API_KEY` in the environment goes on every request, which lets NCBI allow more of them a second.
+`--range` counts from 1 along the record as NCBI numbers it.
+An `NCBI_API_KEY` in the environment goes on every request, which lets NCBI allow more requests a second.
+`SLOPGENE_NCBI_API` names another server to fetch from, as the tests do.
+
 ## Converting and drawing
 
 ```
@@ -477,7 +531,11 @@ slopgene convert "lab/*.dna" --to genbank --out-dir genbank/
 slopgene convert result.gbk -o result.dna
 slopgene render pUC19.dna -o pUC19.png
 slopgene render pUC19.dna -o pUC19.svg --enzymes EcoRI,BamHI --dark
+slopgene render pUC19.dna -o pUC19.png --linear --gc
 ```
+
+`render --gc` plots the GC content along the map: a band inside a circular map and a track under a linear one, with bars outward or up where GC is above 50% and inward or down where it is below, in windows that widen with the sequence.
+`slopgene gc` gives the same content as numbers, one row per window, and `--min` and `--max` keep only the windows within those limits.
 
 SnapGene files survive a read and write unchanged, byte for byte.
 After an edit the writer drops SnapGene's history and cached data, which SnapGene rebuilds when it opens the file.

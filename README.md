@@ -43,13 +43,15 @@ SlopGene is two programs that share one Rust library, so a digest, a PCR or a ma
 
 | Area | Functions |
 |---|---|
-| Files | `.dna`, `.rna` and `.prot` (byte-for-byte round trips, the default for saving), GenBank, FASTA, FASTQ, JSON, and Sanger traces (`.ab1`, `.scf`) for reading |
-| Viewing and editing | circular and linear maps, both strands with translations and enzyme cuts, chromatograms of Sanger reads with the quality of every call, insert, delete, replace, invert, reverse-complement, set origin, topology, features, primers, undo |
+| Files | `.dna`, `.rna` and `.prot` (byte-for-byte round trips, the default for saving), GenBank, FASTA, FASTQ, JSON, Sanger traces (`.ab1`, `.scf`) for reading, and records fetched from NCBI by accession |
+| Viewing and editing | circular and linear maps, a GC plot along them, both strands with translations and enzyme cuts, chromatograms of Sanger reads with the quality of every call, insert, delete, replace, invert, reverse-complement, set origin, topology, features, primers, undo |
 | Enzymes | 581 commercial enzymes from REBASE, named sets, unique cutters, the sites that Dam, Dcm or EcoKI methylation blocks, digests with exact sticky ends and virtual gels |
 | Primers | melting temperatures, pairing scores and design by Primer3's method, binding sites with mismatches |
 | Cloning | PCR, restriction cloning, Gibson, NEBuilder HiFi and In-Fusion assembly, Golden Gate, the enzymes that cut nearest a marked part, and site-directed mutagenesis with the primers that make the change |
 | Protocols | constructions built step by step on a bench of small plasmids that zoom into full maps with the bases under them, with every junction checked |
 | Alignment | Sanger traces, FASTQ reads, whole-plasmid results or other sequences aligned to a map on either strand and through the origin, with low-quality ends trimmed, the protein effect of each change and structural changes (deletions, insertions, duplications, inversions, dimers) |
+| Assembly | overlapping reads joined into one contig, each base settled by a quality-weighted vote and every disagreement between the reads reported |
+| Genome editing | CRISPR guide RNAs for SpCas9, SaCas9 and Cas12a with their cut sites, every other place each guide could cut, and the rule-based warnings, but no invented efficiency score |
 | Analysis | ORFs in six frames, motif and protein search, mass, pI, feature detection from a library of your own maps, codon usage, codon optimisation, reverse translation and silent restriction-site changes for 13 hosts |
 | Scripting | a Rhai engine with every function above, from the command line or the app's console |
 
@@ -64,6 +66,8 @@ slopgene digest pUC19.dna -e EcoRI,PvuII --gel gel.png
 slopgene design-primers pGFP.dna --range 419..1138 --fwd-tail TAAGCAGAATTC
 slopgene align pDoom.dna pDoom_clone3.fa --show
 slopgene verify "sequencing/*.ab1" --refs "maps/"
+slopgene contigs "sequencing/pGFP_*.ab1" -o pGFP_contig.dna
+slopgene crispr pGFP.dna --feature GFP --clean
 slopgene chromatogram read.ab1 --trimmed -o read.png
 slopgene mutate pGFP.dna --range 500..502 --to GCC -o pGFP_E28A.dna
 slopgene optimize pGFP.dna --feature GFP --table human -o pGFP_human.dna

@@ -11,7 +11,8 @@ use std::path::Path;
 type R<T> = Result<T, Box<EvalAltResult>>;
 
 /// Extensions of the sequence files that folder listings pick up.
-pub const SEQUENCE_EXTENSIONS: &[&str] = &["dna", "prot", "rna", "gb", "gbk", "genbank", "gbff", "fa", "fasta", "fna", "faa", "fas", "fsa", "json", "ape"];
+pub const SEQUENCE_EXTENSIONS: &[&str] =
+    &["dna", "prot", "rna", "gb", "gbk", "genbank", "gbff", "fa", "fasta", "fna", "faa", "fas", "fsa", "json", "ape", "fastq", "fq", "ab1", "scf"];
 
 /// Whether a path has one of the [`SEQUENCE_EXTENSIONS`], in any case.
 pub fn is_sequence_file(path: &Path) -> bool {

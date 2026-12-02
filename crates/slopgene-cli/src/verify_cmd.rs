@@ -118,11 +118,23 @@ pub fn verify(reads: &[String], refs: &[String], recursive: bool, top: usize, tr
     }
     let indexes: Vec<(String, KmerIndex)> = references.par_iter().map(|(_, d)| (d.name.clone(), KmerIndex::new(&d.seq, d.is_circular()))).collect();
 
-    let results: Vec<(PathBuf, Result<Value>, String)> = read_paths
+    // Every record of every file, not just the first. A plate of Sanger reads or a run of
+    // whole-plasmid results often arrives as one multi-record file, and judging only its first
+    // record would report a verdict for the whole plate from one read.
+    let reads: Vec<(PathBuf, std::result::Result<Document, String>)> = read_paths
+        .iter()
+        .flat_map(|path| match load_all(path) {
+            Ok(docs) if docs.is_empty() => vec![(path.clone(), Err(format!("{} holds no sequence", path_text(path))))],
+            Ok(docs) => docs.into_iter().map(|doc| (path.clone(), Ok(doc))).collect(),
+            Err(e) => vec![(path.clone(), Err(format!("{e:#}")))],
+        })
+        .collect();
+
+    let results: Vec<(PathBuf, Result<Value>, String)> = reads
         .par_iter()
-        .map(|path| {
+        .map(|(path, loaded)| {
             let outcome = (|| -> Result<(Value, String)> {
-                let read = load(path)?;
+                let read = loaded.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?.clone();
                 let (bases, kept) = read_bases(&read, trim);
                 let ranked = rank_references(&bases, &indexes);
                 let (best, score) = ranked[0];

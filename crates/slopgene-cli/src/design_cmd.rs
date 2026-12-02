@@ -8,7 +8,6 @@ use slopgene_core::pcr::pcr;
 use slopgene_core::primer_design::{self, DesignOptions};
 use slopgene_core::primers::{self, BindingRules, TmConditions};
 use slopgene_core::render::thousands;
-use slopgene_core::span::parse_range;
 use slopgene_core::*;
 use std::path::{Path, PathBuf};
 
@@ -108,10 +107,20 @@ pub fn pcr_cmd(template: &str, fwd: &str, rev: &str, output: Option<&str>, min_t
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn design_primers(path: &str, range: &str, target_tm: f64, fwd_tail: &str, rev_tail: &str, add: bool, output: Option<&str>) -> Result<Output> {
+pub fn design_primers(
+    path: &str,
+    range: Option<&str>,
+    feature: Option<&str>,
+    target_tm: f64,
+    fwd_tail: &str,
+    rev_tail: &str,
+    add: bool,
+    output: Option<&str>,
+) -> Result<Output> {
     let path = PathBuf::from(path);
     let mut doc = load(&path)?;
-    let span = parse_range(range, doc.len(), doc.is_circular())?;
+    // The region comes from a range or from a feature, as the other region commands take it.
+    let span = resolve_region(&doc, range, feature)?.span;
     let tail = |t: &str| -> Result<Vec<u8>> { if t.is_empty() { Ok(Vec::new()) } else { clean_dna(t) } };
     let options = DesignOptions { target_tm, forward_tail: tail(fwd_tail)?, reverse_tail: tail(rev_tail)?, count: 1, ..DesignOptions::default() };
     let pairs = primer_design::design_pairs(&doc, span, &options)?;

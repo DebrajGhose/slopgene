@@ -49,6 +49,7 @@ fn parse_args() -> (StartOptions, [f32; 2]) {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dark" => options.dark = true,
+            "--gc" => options.gc = true,
             "--palette" => options.palette = true,
             "--console" => options.console = true,
             "--view" => {

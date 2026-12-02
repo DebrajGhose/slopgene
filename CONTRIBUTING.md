@@ -47,7 +47,7 @@ To try an update without a real release, point `SLOPGENE_UPDATE_API` at a server
 
 To check the app without a person at the screen, render a screenshot and look at it:
 `slopgene-gui file.dna --view split --size 1360x860 --screenshot shot.png`.
-`--palette` opens the command palette for the picture.
+`--palette` opens the command palette for the picture, and `--gc` plots the GC content on the maps.
 `--align read.gbk` opens the alignment view with that read, and `--select A..B` then scrolls its aligned bases to base A.
 `--view alignment` opens the alignment view with nothing aligned.
 A protocol file (`slopgene.protocol/1` JSON) opens in a protocol tab, and `--step N` shows its step N.

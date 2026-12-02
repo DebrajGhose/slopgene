@@ -137,6 +137,12 @@ impl Play {
     /// near the bottom of the window, and each later frame moves it along the step being played.
     pub fn tick(&mut self, raw: &mut egui::RawInput) {
         let Some(time) = raw.time else { return };
+        // A played session behaves as if its window were in front. egui reports a widget as
+        // having the keyboard only while the window itself is focused. A window opened by a
+        // script may sit behind a screen saver or start from a background process and never be
+        // focused. Typed bases and the Delete key would then go nowhere.
+        raw.focused = true;
+        raw.events.retain(|e| !matches!(e, egui::Event::WindowFocused(false)));
         if self.pointer.is_none() {
             let screen = raw.screen_rect.unwrap_or(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
             let start = pos2(screen.center().x, screen.max.y - 40.0);
@@ -241,8 +247,14 @@ impl Play {
                 }
                 _ => time - self.phase_at >= SETTLE,
             },
+            // The modifiers go down before the key and come up after it as on a real keyboard.
+            // The window reads Shift and Ctrl from the input state as well as from the key event.
+            // Shift with an arrow therefore extends the selection here too.
             Step::Key(key, modifiers) => match self.phase {
                 0 => {
+                    if modifiers != Modifiers::default() {
+                        events.push(egui::Event::ModifiersChanged(modifiers));
+                    }
                     events.push(key_event(key, modifiers, true));
                     self.phase = 1;
                     self.phase_at = time;
@@ -250,6 +262,9 @@ impl Play {
                 }
                 1 => {
                     events.push(key_event(key, modifiers, false));
+                    if modifiers != Modifiers::default() {
+                        events.push(egui::Event::ModifiersChanged(Modifiers::default()));
+                    }
                     self.phase = 2;
                     self.phase_at = time;
                     false
@@ -692,6 +707,39 @@ mod tests {
         assert!(Play::parse("click 1").unwrap_err().contains("X,Y"));
         assert!(Play::parse("jump 1,2").unwrap_err().contains("unknown step"));
         assert!(Play::parse("key Hyperspace").unwrap_err().contains("key"));
+    }
+
+    #[test]
+    fn a_played_window_counts_as_focused() {
+        // egui gives a widget the keyboard only while the window is focused. A window opened by
+        // a script may never be. Every played frame is therefore marked focused. The event that
+        // would say otherwise is dropped and the other events stay.
+        let mut play = Play::parse("wait 1").unwrap();
+        let mut raw = egui::RawInput { time: Some(0.0), focused: false, ..Default::default() };
+        raw.events.push(egui::Event::WindowFocused(false));
+        raw.events.push(egui::Event::Text("G".into()));
+        play.tick(&mut raw);
+        assert!(raw.focused);
+        assert!(raw.events.iter().all(|e| !matches!(e, egui::Event::WindowFocused(false))));
+        assert!(raw.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "G")));
+    }
+
+    #[test]
+    fn a_key_holds_its_modifiers_down_while_pressed() {
+        // The window reads Shift and Ctrl from the input state as well as from the key event.
+        // The modifiers therefore change before the key goes down and change back after it comes
+        // up. A key without modifiers changes nothing.
+        let (events, finished) = events_of("key shift+Right; key Escape", 2.0);
+        assert!(finished);
+        let seen: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::ModifiersChanged(m) => Some(format!("shift={}", m.shift)),
+                egui::Event::Key { key, pressed, .. } => Some(format!("{key:?} down={pressed}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen, vec!["shift=true", "ArrowRight down=true", "ArrowRight down=false", "shift=false", "Escape down=true", "Escape down=false"]);
     }
 
     /// Run a script frame by frame at 60 Hz and gather the events it feeds the window.

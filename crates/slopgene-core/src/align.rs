@@ -36,6 +36,11 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 const K: usize = 15;
+
+/// The shortest stretch two sequences must share before the aligner can find them in each
+/// other. Nothing shorter seeds a chain, so an overlap under this length is invisible however
+/// well it matches.
+pub const SEED_LEN: usize = K;
 /// Alignment scores: match, mismatch, gap open, gap extend.
 const MATCH: i32 = 2;
 const MISMATCH: i32 = -3;
@@ -812,14 +817,17 @@ fn finish(reference: &Document, index: &KmerIndex, pass: Pass, whole: bool) -> A
         })
         .collect();
     // A whole-plasmid read is shown from the reference's first base, and its differences are
-    // listed in that order too.
+    // listed in that order too. The alignment then begins where its turned columns begin rather
+    // than where the pass opened the read.
+    let mut ref_start = to_ref(first_ref);
     if whole {
         start_at_the_origin(&mut aligned, &mut events, &mut small);
         small.sort_by_key(|d| d.columns.start);
+        ref_start = aligned.iter().find_map(|c| c.reference).unwrap_or(ref_start);
     }
     Alignment {
         reverse: pass.reverse,
-        ref_start: to_ref(first_ref),
+        ref_start,
         ref_covered,
         read_aligned,
         read_len: probe.len(),
@@ -1792,6 +1800,9 @@ mod tests {
         let read = alphabet::revcomp(&read);
         let aln = align_read(&doc, &read, false).unwrap();
         assert!(aln.reverse);
+        // A read of the whole circle is shown from the map's first base, wherever it started.
+        assert!(aln.whole_read);
+        assert_eq!(aln.ref_start, 0, "the alignment begins at the map's first base");
         assert_eq!(aln.differences.len(), 1, "{:?}", aln.differences);
         let d = &aln.differences[0];
         assert_eq!(d.kind, DiffKind::Substitution);

@@ -376,9 +376,14 @@ impl ProtocolTab {
             let parent = result.inputs.first()?;
             let region = result.findings.region?;
             let enzymes = EnzymeDb::builtin().set(&self.set).unwrap_or_default();
-            let insert = self.protocol.steps.get(step).is_some_and(|s| protocol::part_role(&self.protocol, &s.id) == Some(PartRole::Keep));
-            let vector = if insert { other_plasmid(&self.protocol, &self.run, step) } else { None };
-            let found = excise::nearest_cuts(&parent.doc, region, &enzymes, vector.as_ref(), NEAREST);
+            let role = self.protocol.steps.get(step).and_then(|s| protocol::part_role(&self.protocol, &s.id));
+            let vector = if role == Some(PartRole::Keep) { other_plasmid(&self.protocol, &self.run, step) } else { None };
+            // A part the insert replaces is taken out by cuts inside it as much as beside it.
+            let found = if role == Some(PartRole::Replace) {
+                excise::cuts_to_remove(&parent.doc, region, &enzymes, vector.as_ref(), NEAREST)
+            } else {
+                excise::nearest_cuts(&parent.doc, region, &enzymes, vector.as_ref(), NEAREST)
+            };
             self.near = Some((key, found));
         }
         self.near.as_ref().map(|(_, n)| n)
@@ -3073,7 +3078,12 @@ fn cut_section(
     if let (Some(listed), Some(part)) = (listed, &part) {
         section_title(ui, "Pick one enzyme on each side", palette);
         for (before, side) in [(true, &listed.before), (false, &listed.after)] {
-            let word = if before { "Before" } else { "After" };
+            let word = match (role == Some(PartRole::Replace), before) {
+                (true, true) => "In or before",
+                (true, false) => "In or after",
+                (false, true) => "Before",
+                (false, false) => "After",
+            };
             ui.label(RichText::new(format!("{word} {part}, nearest first")).small().color(palette.muted));
             if side.is_empty() {
                 ui.label(RichText::new("no enzyme of this set cuts there").small().color(palette.faint));
@@ -3465,15 +3475,18 @@ fn chip(
     let mut job = egui::text::LayoutJob::default();
     let format = |color: Color32, font: egui::FontId| egui::TextFormat { font_id: font, color, ..Default::default() };
     job.append(&near.enzyme, 0.0, format(palette.ink, style::bold_font(12.5)));
-    job.append(&format!("  {} bp", thousands(near.distance)), 0.0, format(palette.muted, style::ui_font(12.0)));
+    let where_ = if near.inside { "  inside".to_string() } else { format!("  {} bp", thousands(near.distance)) };
+    job.append(&where_, 0.0, format(palette.muted, style::ui_font(12.0)));
     if joins == Some(true) {
         job.append("  ✓", 0.0, format(palette.ok, style::bold_font(12.0)));
     }
-    let mut lines = vec![
-        format!("Cuts {} bp {} {part}, after base {}.", thousands(near.distance), if before { "before" } else { "after" }, thousands(near.pos)),
-        format!("Leaves a {} end.", near.end_text()),
-        format!("Cuts this map {} time{}.", near.cuts, if near.cuts == 1 { "" } else { "s" }),
-    ];
+    let place = if near.inside {
+        format!("Cuts inside {part}, after base {}.", thousands(near.pos))
+    } else {
+        format!("Cuts {} bp {} {part}, after base {}.", thousands(near.distance), if before { "before" } else { "after" }, thousands(near.pos))
+    };
+    let mut lines =
+        vec![place, format!("Leaves a {} end.", near.end_text()), format!("Cuts this map {} time{}.", near.cuts, if near.cuts == 1 { "" } else { "s" })];
     if let (Some(n), Some(other)) = (near.vector_cuts, other) {
         lines.push(format!("Cuts {other} {n} time{}.", if n == 1 { "" } else { "s" }));
     }

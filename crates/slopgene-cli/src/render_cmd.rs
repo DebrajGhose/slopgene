@@ -23,6 +23,7 @@ pub fn run(
     scale: f32,
     font_size: f32,
     linear: bool,
+    gc: bool,
     colors: &str,
 ) -> Result<Output> {
     let colors = render::ColorMode::parse(colors).ok_or_else(|| anyhow!("--colors must be palette or file"))?;
@@ -38,8 +39,16 @@ pub fn run(
         let chosen = choose_enzymes(db, enzymes)?;
         render::unique_cutter_marks(&doc, &chosen)
     };
-    let options =
-        MapOptions { width, height, theme: if dark { Theme::dark() } else { Theme::light() }, font_size, enzymes: marks, colors, ..MapOptions::default() };
+    let options = MapOptions {
+        width,
+        height,
+        theme: if dark { Theme::dark() } else { Theme::light() },
+        font_size,
+        enzymes: marks,
+        colors,
+        gc_plot: gc,
+        ..MapOptions::default()
+    };
     let scene = render::render_map(&doc, &options, &ApproxMeasure);
     let target = output.map(PathBuf::from).unwrap_or_else(|| input.with_extension("svg"));
     save_scene(&scene, &target, scale)?;

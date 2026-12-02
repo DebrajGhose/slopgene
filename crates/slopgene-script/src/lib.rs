@@ -213,6 +213,8 @@ fn register_documents(engine: &mut Engine) {
         let docs = core(io::read_path(path))?;
         Ok(docs.into_iter().map(|doc| Dynamic::from(Doc { doc, path: Some(PathBuf::from(path)) })).collect())
     });
+    engine.register_fn("fetch", |accession: &str| -> R<Doc> { fetch_record(accession, &Map::new()) });
+    engine.register_fn("fetch", |accession: &str, options: Map| -> R<Doc> { fetch_record(accession, &options) });
     engine.register_fn("new_dna", |name: &str, seq: &str| -> R<Doc> { Ok(Doc { doc: fresh_dna(name, clean(seq)?, Topology::Linear), path: None }) });
     engine.register_fn("new_dna", |name: &str, seq: &str, topology: &str| -> R<Doc> {
         let t = Topology::parse(topology).ok_or("topology must be linear or circular")?;
@@ -480,8 +482,105 @@ fn chromatogram_to(doc: &Document, path: &str, options: Map) -> R<String> {
     Ok(path.to_string())
 }
 
+/// The guide RNAs a nuclease could use. Options: nuclease, feature or start and end to cut
+/// inside, max_mismatches, and against (documents to look for other sites in).
+fn crispr_of(d: &mut Doc, options: &Map) -> R<Array> {
+    use slopgene_core::crispr::{self, GuideOptions};
+    let name = options.get("nuclease").map(|v| v.to_string()).unwrap_or_else(|| "SpCas9".into());
+    let nuclease = crispr::nuclease(&name).ok_or_else(|| format!("no nuclease called {name}"))?;
+    // The stretch to cut inside: a feature by name, or a 1-based range.
+    let within = match options.get("feature").map(|v| v.to_string()) {
+        Some(feature) => Some(core(slopgene_core::protocol::locate(&d.doc, &feature))?),
+        None => match (options.get("start"), options.get("end")) {
+            (Some(a), Some(b)) => Some(span_of(&d.doc, a.as_int().map_err(|_| "start must be a number")?, b.as_int().map_err(|_| "end must be a number")?)?),
+            _ => None,
+        },
+    };
+    let settings = GuideOptions { nuclease, within, max_mismatches: options.get("max_mismatches").and_then(|v| v.as_int().ok()).unwrap_or(3).max(0) as usize };
+    let mut guides = core(crispr::guides(&d.doc, &settings))?;
+    // The document itself is always searched for other places a guide could cut.
+    let others: Vec<Doc> = match options.get("against").and_then(|v| v.clone().try_cast::<Array>()) {
+        Some(list) => list.into_iter().filter_map(|v| v.try_cast::<Doc>()).collect(),
+        None => Vec::new(),
+    };
+    let mut searched: Vec<&Document> = vec![&d.doc];
+    searched.extend(others.iter().map(|o| &o.doc));
+    crispr::off_targets(&mut guides, &searched, &settings);
+    let len = d.doc.len();
+    Ok(guides
+        .iter()
+        .map(|g| {
+            let (start, end) = g.span.to_1based(len.max(1));
+            to_dyn(serde_json::json!({
+                "spacer": g.text(),
+                "pam": String::from_utf8_lossy(&g.pam),
+                "start": start,
+                "end": end,
+                "strand": if g.strand == slopgene_core::Strand::Reverse { "reverse" } else { "forward" },
+                "cut": g.cut.0,
+                "gc_percent": (g.gc * 1000.0).round() / 10.0,
+                "in_features": g.in_features,
+                "off_targets": g.off_targets.len(),
+                "exact_off_targets": g.exact_off_targets(),
+                "warnings": g.warnings,
+            }))
+        })
+        .collect())
+}
+
+/// Lay overlapping reads over one another and return the contigs they make. Options:
+/// min_overlap, min_identity, trim, name.
+fn contigs_of(reads: Array, options: &Map) -> R<Dynamic> {
+    use slopgene_core::assemble::{self, AssembleOptions};
+    let docs: Vec<Document> = reads
+        .into_iter()
+        .map(|r| r.try_cast::<Doc>().map(|d| d.doc).ok_or_else(|| "contigs takes a list of documents".into()))
+        .collect::<R<Vec<Document>>>()?;
+    let number = |k: &str, default: f64| options.get(k).and_then(|v| v.as_float().ok().or_else(|| v.as_int().ok().map(|i| i as f64))).unwrap_or(default);
+    let settings = AssembleOptions {
+        min_overlap: number("min_overlap", 25.0).max(0.0) as usize,
+        min_identity: number("min_identity", 0.9),
+        trim: options.get("trim").and_then(|v| v.as_bool().ok()).unwrap_or(true),
+        name: options.get("name").map(|v| v.to_string()).unwrap_or_default(),
+        close_circles: options.get("circular").and_then(|v| v.as_bool().ok()).unwrap_or(false),
+    };
+    let made = core(assemble::assemble(&docs, &settings))?;
+    // Each contig with the consensus as a document, so a script can save or align it.
+    let contigs: Vec<Dynamic> = made
+        .contigs
+        .iter()
+        .map(|c| {
+            let len = c.doc.len();
+            let reads: Vec<serde_json::Value> = c
+                .reads
+                .iter()
+                .map(|r| {
+                    let (start, end) = r.span.to_1based(len.max(1));
+                    serde_json::json!({ "name": r.name, "start": start, "end": end, "reverse": r.reverse, "identity": (r.identity * 1000.0).round() / 1000.0, "dropped": r.dropped })
+                })
+                .collect();
+            let disagreements: Vec<serde_json::Value> =
+                c.disagreements.iter().map(|d| serde_json::json!({ "position": d.at + 1, "consensus": (d.consensus as char).to_string(), "description": d.describe() })).collect();
+            let mut map = Map::new();
+            map.insert("contig".into(), Dynamic::from(Doc { doc: c.doc.clone(), path: None }));
+            map.insert("length".into(), Dynamic::from(len as i64));
+            map.insert("circular".into(), Dynamic::from(c.doc.is_circular()));
+            map.insert("circular_overlap".into(), c.circular_overlap.map_or(Dynamic::UNIT, |o| Dynamic::from(o as i64)));
+            map.insert("reads".into(), to_dyn(serde_json::Value::Array(reads)));
+            map.insert("disagreements".into(), to_dyn(serde_json::Value::Array(disagreements)));
+            map.insert("read_more_than_once".into(), Dynamic::from(c.overlapped() as i64));
+            map.insert("summary".into(), Dynamic::from(c.summary()));
+            Dynamic::from(map)
+        })
+        .collect();
+    let mut out = Map::new();
+    out.insert("contigs".into(), Dynamic::from(contigs));
+    out.insert("unplaced".into(), Dynamic::from(made.unplaced.into_iter().map(Dynamic::from).collect::<Array>()));
+    Ok(Dynamic::from(out))
+}
+
 /// Draw a map to SVG or PNG. Options: width, height, enzymes (set or list, "none"), dark,
-/// colors ("palette" or "file").
+/// colors ("palette" or "file") and gc (true plots the GC content along the map).
 fn render_to(doc: &Document, path: &str, options: Map) -> R<String> {
     let num = |k: &str, default: f32| {
         options.get(k).and_then(|v| v.as_float().ok().map(|f| f as f32).or_else(|| v.as_int().ok().map(|i| i as f32))).unwrap_or(default)
@@ -496,6 +595,7 @@ fn render_to(doc: &Document, path: &str, options: Map) -> R<String> {
         theme: if dark { Theme::dark() } else { Theme::light() },
         enzymes: marks,
         colors,
+        gc_plot: options.get("gc").and_then(|v| v.as_bool().ok()).unwrap_or(false),
         ..MapOptions::default()
     };
     let scene = render::render_map(doc, &map_options, &ApproxMeasure);
@@ -576,6 +676,24 @@ fn register_analysis(engine: &mut Engine) {
     engine.register_fn("excision", |d: &mut Doc, start: i64, end: i64, left: &str, right: &str, options: Map| -> R<Dynamic> {
         excision_of(d, start, end, left, right, options)
     });
+    engine.register_fn("gc_windows", |d: &mut Doc, window: i64, step: i64| -> R<Array> {
+        let (window, step) = (usize_of(window, "window")?, usize_of(step, "step")?);
+        if window == 0 || step == 0 {
+            return err("window and step must be at least 1");
+        }
+        let len = d.doc.len();
+        let mut windows = Array::new();
+        let mut start = 0;
+        while start < len {
+            let end = if d.doc.is_circular() { start + window } else { (start + window).min(len) };
+            let span = Span::new(start, end).normalize(len);
+            let (a, b) = span.to_1based(len);
+            let gc = alphabet::gc_fraction(&d.doc.subseq(span)) * 100.0;
+            windows.push(to_dyn(serde_json::json!({ "start": a, "end": b, "gc": gc })));
+            start += step;
+        }
+        Ok(windows)
+    });
     engine.register_fn("orfs", |d: &mut Doc| -> Array { orfs_of(&d.doc, 75) });
     engine.register_fn("orfs", |d: &mut Doc, min_codons: i64| -> R<Array> { Ok(orfs_of(&d.doc, usize_of(min_codons, "min_codons")?)) });
     engine.register_fn("find", |d: &mut Doc, pattern: &str| -> R<Array> { find_in(&d.doc, pattern, 0) });
@@ -628,6 +746,10 @@ fn register_analysis(engine: &mut Engine) {
         Ok(to_dyn(value))
     });
     engine.register_fn("circularize", |a: Doc| -> R<Doc> { Ok(Doc { doc: core(circularize(&a.doc))?, path: None }) });
+    engine.register_fn("crispr", |d: &mut Doc| -> R<Array> { crispr_of(d, &Map::new()) });
+    engine.register_fn("crispr", |d: &mut Doc, options: Map| -> R<Array> { crispr_of(d, &options) });
+    engine.register_fn("contigs", |reads: Array| -> R<Dynamic> { contigs_of(reads, &Map::new()) });
+    engine.register_fn("contigs", |reads: Array, options: Map| -> R<Dynamic> { contigs_of(reads, &options) });
 
     // Site-directed mutagenesis, and the codon tools.
     engine.register_fn("mutagenesis", |d: &mut Doc, start: i64, end: i64, to: &str| -> R<Dynamic> {
@@ -830,6 +952,17 @@ fn reverse_translate_with(protein: &str, table: &str, options: &Map) -> R<String
         other => return err(format!("mode must be frequent, weighted or degenerate (got '{other}')")),
     };
     Ok(String::from_utf8_lossy(&dna).into_owned())
+}
+
+/// A record from NCBI, whole or the `range` of it (a 1-based range such as "1000..2500"),
+/// reverse-complemented when `revcomp` is set.
+fn fetch_record(accession: &str, options: &Map) -> R<Doc> {
+    let range = match text_option(options, "range") {
+        Some(text) => Some(core(ncbi::parse_range(&text))?),
+        None => None,
+    };
+    let request = ncbi::Request { accession: accession.to_string(), range, revcomp: bool_option(options, "revcomp").unwrap_or(false) };
+    Ok(Doc { doc: core(ncbi::fetch(&request))?, path: None })
 }
 
 /// Add features from a library (an array of file paths or documents) to a document; returns

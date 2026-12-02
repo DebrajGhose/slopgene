@@ -35,11 +35,21 @@ pub struct ViewSettings {
     pub show_translations: bool,
     pub show_enzymes: bool,
     pub show_primers: bool,
+    /// Plot the GC content along the map.
+    pub show_gc: bool,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        ViewSettings { dark: false, colors: ColorMode::Palette, show_complement: true, show_translations: true, show_enzymes: true, show_primers: true }
+        ViewSettings {
+            dark: false,
+            colors: ColorMode::Palette,
+            show_complement: true,
+            show_translations: true,
+            show_enzymes: true,
+            show_primers: true,
+            show_gc: false,
+        }
     }
 }
 
@@ -47,6 +57,7 @@ impl Default for ViewSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    ImportNcbi,
     NewSequence,
     NewProtocol,
     Save,
@@ -69,6 +80,7 @@ pub enum Action {
     ToggleTranslations,
     ToggleEnzymes,
     TogglePrimers,
+    ToggleGc,
     ToggleInspector,
     ToggleConsole,
     Find,
@@ -90,6 +102,7 @@ pub enum Action {
     ExportGenBank,
     ExportFasta,
     AlignRead,
+    AssembleReads,
     DetectFeatures,
     Palette,
     Update,
@@ -99,6 +112,7 @@ impl Action {
     /// The palette's commands in the order it lists them, group by group (see [`Action::group`]).
     pub const ALL: &'static [Action] = &[
         Action::Open,
+        Action::ImportNcbi,
         Action::NewSequence,
         Action::NewProtocol,
         Action::Save,
@@ -107,6 +121,7 @@ impl Action {
         Action::Reload,
         Action::Update,
         Action::AlignRead,
+        Action::AssembleReads,
         Action::Digest,
         Action::DetectFeatures,
         Action::Undo,
@@ -139,6 +154,7 @@ impl Action {
         Action::ToggleTranslations,
         Action::ToggleEnzymes,
         Action::TogglePrimers,
+        Action::ToggleGc,
         Action::ExportSvg,
         Action::ExportPng,
         Action::ExportBench,
@@ -150,10 +166,16 @@ impl Action {
     /// commands, so they show without scrolling.
     pub fn group(self) -> &'static str {
         match self {
-            Action::Open | Action::NewSequence | Action::NewProtocol | Action::Save | Action::SaveAs | Action::Close | Action::Reload | Action::Update => {
-                "File"
-            }
-            Action::AlignRead | Action::Digest | Action::DetectFeatures => "Tools",
+            Action::Open
+            | Action::ImportNcbi
+            | Action::NewSequence
+            | Action::NewProtocol
+            | Action::Save
+            | Action::SaveAs
+            | Action::Close
+            | Action::Reload
+            | Action::Update => "File",
+            Action::AlignRead | Action::AssembleReads | Action::Digest | Action::DetectFeatures => "Tools",
             Action::ViewMap
             | Action::ViewSequence
             | Action::ViewSplit
@@ -166,6 +188,7 @@ impl Action {
             | Action::ToggleTranslations
             | Action::ToggleEnzymes
             | Action::TogglePrimers
+            | Action::ToggleGc
             | Action::Palette => "View",
             Action::ExportSvg | Action::ExportPng | Action::ExportBench | Action::ExportGenBank | Action::ExportFasta => "Export",
             _ => "Edit",
@@ -175,6 +198,7 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Open => "Open file…",
+            Action::ImportNcbi => "Import from NCBI…",
             Action::NewSequence => "New sequence…",
             Action::NewProtocol => "New cloning protocol",
             Action::Save => "Save",
@@ -197,6 +221,7 @@ impl Action {
             Action::ToggleTranslations => "Toggle translations",
             Action::ToggleEnzymes => "Toggle enzyme sites",
             Action::TogglePrimers => "Toggle primers",
+            Action::ToggleGc => "Toggle GC plot",
             Action::ToggleInspector => "Toggle inspector panel",
             Action::ToggleConsole => "Toggle script console",
             Action::Find => "Find…",
@@ -218,6 +243,7 @@ impl Action {
             Action::ExportGenBank => "Export as GenBank…",
             Action::ExportFasta => "Export as FASTA…",
             Action::AlignRead => "Align reads or other sequences to this one…",
+            Action::AssembleReads => "Assemble overlapping reads into a contig…",
             Action::DetectFeatures => "Detect features from a library folder…",
             Action::Palette => "Command palette",
             Action::Update => "Check for updates…",
@@ -332,6 +358,8 @@ pub fn read_shortcuts(ctx: &egui::Context, document_keys: bool) -> KeyRequests {
 pub struct StartOptions {
     pub files: Vec<PathBuf>,
     pub dark: bool,
+    /// Plot the GC content on the maps from the start.
+    pub gc: bool,
     pub view: Option<View>,
     pub select: Option<String>,
     pub feature: Option<String>,
@@ -408,6 +436,33 @@ struct NewSequenceDialog {
     sequence: String,
     circular: bool,
     error: Option<String>,
+}
+
+/// Where a fetch on its own thread leaves its answer, which is empty until it lands.
+type Landing = Arc<Mutex<Option<std::result::Result<Document, String>>>>;
+
+/// The Import from NCBI dialog: what was typed, and the fetch on its way.
+#[derive(Default)]
+struct ImportDialog {
+    text: String,
+    /// The accession being fetched on a thread, and the slot its answer lands in.
+    pending: Option<(String, Landing)>,
+    error: Option<String>,
+}
+
+/// What the import dialog asks for: an accession, and after a space a 1-based range such as
+/// 1000..2500 for a stretch of the record.
+fn parse_import(text: &str) -> std::result::Result<slopgene_core::ncbi::Request, String> {
+    let mut words = text.split_whitespace();
+    let accession = words.next().ok_or("type an accession, such as U55762")?.to_string();
+    let range = match words.next() {
+        Some(range) => Some(slopgene_core::ncbi::parse_range(range).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    if words.next().is_some() {
+        return Err("type one accession, with a range such as 1000..2500 after it to fetch part of the record".into());
+    }
+    Ok(slopgene_core::ncbi::Request { accession, range, revcomp: false })
 }
 
 struct FeatureDialog {
@@ -490,6 +545,7 @@ pub struct SlopGeneApp {
     find: FindState,
     goto: Option<String>,
     new_sequence: Option<NewSequenceDialog>,
+    import: Option<ImportDialog>,
     feature_dialog: Option<FeatureDialog>,
     mutagenesis_dialog: Option<MutagenesisDialog>,
     methylation_dialog: Option<MethylationDialog>,
@@ -549,13 +605,14 @@ impl SlopGeneApp {
             active: 0,
             protocols: Vec::new(),
             front: Front::Document,
-            settings: ViewSettings { dark, ..ViewSettings::default() },
+            settings: ViewSettings { dark, show_gc: start.gc, ..ViewSettings::default() },
             show_inspector: true,
             show_console: start.console,
             palette: if start.palette { PaletteState::opened() } else { PaletteState::default() },
             find: FindState::default(),
             goto: None,
             new_sequence: None,
+            import: None,
             feature_dialog: None,
             mutagenesis_dialog: None,
             methylation_dialog: None,
@@ -655,6 +712,7 @@ impl SlopGeneApp {
         self.palette.open
             || self.goto.is_some()
             || self.new_sequence.is_some()
+            || self.import.is_some()
             || self.feature_dialog.is_some()
             || self.mutagenesis_dialog.is_some()
             || self.methylation_dialog.is_some()
@@ -773,6 +831,7 @@ impl SlopGeneApp {
             enzymes: marks,
             colors: self.settings.colors,
             show_primers: self.settings.show_primers,
+            gc_plot: self.settings.show_gc,
             ..Default::default()
         };
         let scene = slopgene_core::render::render_map(&tab.doc, &options, &slopgene_core::render::ApproxMeasure);
@@ -908,10 +967,12 @@ impl SlopGeneApp {
             Action::ToggleTranslations => self.settings.show_translations = !self.settings.show_translations,
             Action::ToggleEnzymes => self.settings.show_enzymes = !self.settings.show_enzymes,
             Action::TogglePrimers => self.settings.show_primers = !self.settings.show_primers,
+            Action::ToggleGc => self.settings.show_gc = !self.settings.show_gc,
             Action::ToggleInspector => self.show_inspector = !self.show_inspector,
             Action::ToggleConsole => self.show_console = !self.show_console,
             Action::Find => self.find.open = true,
             Action::GoTo => self.goto = Some(String::new()),
+            Action::ImportNcbi => self.import = Some(ImportDialog::default()),
             Action::ReverseComplement => {
                 if let Some(t) = self.tab() {
                     let _ = t.edit(|d| {
@@ -1035,6 +1096,7 @@ impl SlopGeneApp {
             Action::Palette => self.palette = PaletteState::opened(),
             Action::Update => self.updater.open_dialog(),
             Action::AlignRead => self.open_alignment_view(),
+            Action::AssembleReads => self.assemble_reads(),
             Action::DetectFeatures => self.detect_features_dialog(),
         }
     }
@@ -1059,6 +1121,47 @@ impl SlopGeneApp {
     fn other_dna_documents(&self) -> Vec<(u64, String)> {
         let active = self.tabs.get(self.active).map(|t| t.id);
         self.tabs.iter().filter(|t| Some(t.id) != active && t.doc.molecule == Molecule::Dna).map(|t| (t.id, t.title())).collect()
+    }
+
+    /// Ask for reads, lay the overlapping ones over one another, and open each contig as a tab.
+    /// The contig carries the quality of every base, so it aligns to a map like a read does.
+    fn assemble_reads(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Reads to assemble")
+            .add_filter("Sequencing reads", &["ab1", "scf", "fastq", "fq", "gb", "gbk", "genbank", "fasta", "fa", "fas", "seq", "dna", "json"])
+            .add_filter("All files", &["*"])
+            .pick_files();
+        let Some(paths) = picked else { return };
+        let mut reads = Vec::new();
+        let mut problems = Vec::new();
+        for path in &paths {
+            match io::read_path(path) {
+                Ok(docs) => reads.extend(docs.into_iter().filter(|d| d.molecule == Molecule::Dna && !d.is_empty())),
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+        if reads.len() < 2 {
+            self.note(match problems.is_empty() {
+                true => "choose two or more DNA reads to assemble".to_string(),
+                false => format!("not read: {}", problems.join("; ")),
+            });
+            return;
+        }
+        match slopgene_core::assemble::assemble(&reads, &slopgene_core::assemble::AssembleOptions::default()) {
+            Ok(made) => {
+                let mut said: Vec<String> = made.contigs.iter().map(|c| c.summary()).collect();
+                if !made.unplaced.is_empty() {
+                    said.push(format!("{} did not overlap the rest", made.unplaced.join(", ")));
+                }
+                for contig in made.contigs {
+                    let mut doc = contig.doc;
+                    doc.meta.created = Some(clock::today_iso());
+                    self.open_new_tab(doc);
+                }
+                self.note(said.join("; "));
+            }
+            Err(e) => self.note(e.to_string()),
+        }
     }
 
     /// Ask for sequence files and align every record in them to the open document.
@@ -2243,6 +2346,77 @@ impl SlopGeneApp {
             }
             if done || modal.should_close() {
                 self.goto = None;
+            }
+        }
+
+        // Import a record from NCBI. The fetch runs on a thread, and the dialog shows it on its
+        // way until the record arrives as a new tab, or the error shows in the dialog.
+        if let Some(dialog) = self.import.as_mut() {
+            let mut start = false;
+            let mut cancel = false;
+            let waiting = dialog.pending.is_some();
+            let modal = egui::Modal::new(egui::Id::unique("import-ncbi")).show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.heading("Import from NCBI");
+                ui.label("An accession such as U55762, NM_000546.6 or P04637. A range after it, such as NC_000913.3 1000..2500, fetches part of the record.");
+                let field = ui.add_enabled(!waiting, egui::TextEdit::singleline(&mut dialog.text).hint_text("accession").desired_width(f32::INFINITY));
+                if !waiting {
+                    field.request_focus();
+                }
+                if let Some((accession, _)) = &dialog.pending {
+                    ui.label(RichText::new(format!("Fetching {accession}…")).color(palette.muted));
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                if let Some(e) = &dialog.error {
+                    ui.label(RichText::new(e).color(palette.warn));
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!waiting, egui::Button::new("Fetch")).clicked() || (!waiting && ui.input(|i| i.key_pressed(Key::Enter))) {
+                        start = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if start {
+                match parse_import(&dialog.text) {
+                    Ok(request) => {
+                        let slot = Arc::new(Mutex::new(None));
+                        let told = slot.clone();
+                        let accession = request.accession.clone();
+                        std::thread::spawn(move || {
+                            let answer = slopgene_core::ncbi::fetch(&request).map_err(|e| e.to_string());
+                            if let Ok(mut s) = told.lock() {
+                                *s = Some(answer);
+                            }
+                        });
+                        dialog.pending = Some((accession, slot));
+                        dialog.error = None;
+                    }
+                    Err(e) => dialog.error = Some(e),
+                }
+            }
+            // The answer, once the thread has put it in the slot.
+            let answer = dialog.pending.as_ref().and_then(|(_, slot)| slot.lock().ok().and_then(|mut s| s.take()));
+            let mut done = cancel || modal.should_close();
+            match answer {
+                Some(Ok(doc)) => {
+                    let mut tab = DocTab::new(doc, None);
+                    tab.dirty = true;
+                    self.tabs.push(tab);
+                    self.active = self.tabs.len() - 1;
+                    self.front = Front::Document;
+                    done = true;
+                }
+                Some(Err(e)) => {
+                    dialog.pending = None;
+                    dialog.error = Some(e);
+                }
+                None => {}
+            }
+            if done {
+                self.import = None;
             }
         }
 

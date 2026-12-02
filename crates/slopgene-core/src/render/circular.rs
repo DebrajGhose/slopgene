@@ -61,6 +61,9 @@ pub fn render(doc: &Document, options: &MapOptions, measure: &dyn TextMeasure) -
     let track_count = tracks.iter().copied().max().map(|t| t + 1).unwrap_or(1);
     let track_radius = |track: usize| radius - track as f32 * (thickness + track_gap);
     let innermost = track_radius(track_count.saturating_sub(1)) - thickness / 2.0;
+    // A GC plot takes a band inside the features, and the ticks move in to make room for it.
+    let gc_band = if options.gc_plot { (radius * 0.14).clamp(10.0, 26.0) } else { 0.0 };
+    let inner_free = if options.gc_plot { innermost - gc_band - 6.0 } else { innermost };
 
     // Selection: a translucent band across every track.
     if let Some(sel) = options.selection.filter(|s| !s.is_empty()) {
@@ -74,6 +77,29 @@ pub fn render(doc: &Document, options: &MapOptions, measure: &dyn TextMeasure) -
 
     // Backbone.
     scene.push(Shape::Circle { center, radius, fill: None, stroke: Some((theme.backbone, 1.4)) }, Tag::Backbone);
+
+    // GC content as a band inside the features: a bar at each sample, out from the middle of
+    // the band where GC is above half and in where it is below, so a GC-rich stretch bulges
+    // outward. The window is named in a corner the labels leave free.
+    if options.gc_plot {
+        let samples = seq_len.clamp(90, 720);
+        let values = super::gc_samples(&doc.seq, true, samples);
+        let mid = innermost - 6.0 - gc_band / 2.0;
+        for (k, value) in values.iter().enumerate() {
+            let a0 = angle_of(k as f64 * seq_len as f64 / samples as f64);
+            let a1 = angle_of((k + 1) as f64 * seq_len as f64 / samples as f64);
+            let reach = (value - 0.5) * gc_band;
+            if reach.abs() < 0.2 {
+                continue;
+            }
+            let color = if *value >= 0.5 { theme.gc_high } else { theme.gc_low };
+            let points = vec![polar(center, mid, a0), polar(center, mid, a1), polar(center, mid + reach, a1), polar(center, mid + reach, a0)];
+            scene.push(Shape::Polygon { points, fill: color, stroke: None }, Tag::None);
+        }
+        scene.push(Shape::Circle { center, radius: mid, fill: None, stroke: Some((theme.faint, 1.0)) }, Tag::None);
+        let legend = format!("GC content in {} bp windows, outward above 50%", crate::stats::map_gc_window(seq_len));
+        scene.push(Shape::Text { pos: [8.0, h - font], text: legend, size: font * 0.85, color: theme.muted, anchor: Anchor::Start, bold: false }, Tag::None);
+    }
 
     // Name and length for the middle. They are measured before the ticks because on a small
     // circle the position numbers inside it would run into them.
@@ -89,7 +115,7 @@ pub fn render(doc: &Document, options: &MapOptions, measure: &dyn TextMeasure) -
     // middle clear: the corners of the name block must stay inside the ring of numbers.
     if options.show_ticks {
         let step = nice_tick_step(seq_len, 8);
-        let tick_outer = innermost - 4.0;
+        let tick_outer = inner_free - 4.0;
         let tick_inner = tick_outer - 5.0;
         let number_size = font * 0.82;
         let number_radius = tick_inner - font * 1.3;

@@ -111,9 +111,71 @@ pub fn document_mass(doc: &Document) -> f64 {
     }
 }
 
+/// GC content along a sequence, one value per base: the fraction of G and C among the counted
+/// bases of the window of `window` bases centred on that base. On a circle the window runs
+/// through the origin, and on a linear molecule it is cut short at the ends. Ambiguous bases
+/// are not counted, as in [`crate::alphabet::gc_fraction`]. A window of 0, or one at least as
+/// long as the sequence, gives the GC of the whole sequence at every base.
+pub fn gc_profile(seq: &[u8], window: usize, circular: bool) -> Vec<f32> {
+    let len = seq.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    if window == 0 || window >= len {
+        return vec![crate::alphabet::gc_fraction(seq) as f32; len];
+    }
+    // Running counts along the sequence, written out twice on a circle so a window through the
+    // origin is one slice of them.
+    let doubled = if circular { 2 * len } else { len };
+    let mut gc = vec![0u32; doubled + 1];
+    let mut counted = vec![0u32; doubled + 1];
+    for ii in 0..doubled {
+        let (g, c) = match seq[ii % len].to_ascii_uppercase() {
+            b'G' | b'C' | b'S' => (1, 1),
+            b'A' | b'T' | b'U' | b'W' => (0, 1),
+            _ => (0, 0),
+        };
+        gc[ii + 1] = gc[ii] + g;
+        counted[ii + 1] = counted[ii] + c;
+    }
+    let before = window / 2;
+    (0..len)
+        .map(|ii| {
+            let (start, end) = if circular {
+                let start = (ii + len - before) % len;
+                (start, start + window)
+            } else {
+                (ii.saturating_sub(before), (ii + window - before).min(len))
+            };
+            let n = counted[end] - counted[start];
+            if n == 0 { 0.0 } else { (gc[end] - gc[start]) as f32 / n as f32 }
+        })
+        .collect()
+}
+
+/// The window a map plots GC over: wider on a longer sequence, so the plot stays readable.
+pub fn map_gc_window(len: usize) -> usize {
+    (len / 60).clamp(25, 400)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_runs_along_the_sequence_and_through_the_origin() {
+        // Four G then four A, in windows of four centred on each base.
+        let linear = gc_profile(b"GGGGAAAA", 4, false);
+        assert_eq!(linear, [1.0, 1.0, 1.0, 0.75, 0.5, 0.25, 0.0, 0.0]);
+        // On a circle the window of the first base takes two A from the end.
+        let circular = gc_profile(b"GGGGAAAA", 4, true);
+        assert_eq!(circular, [0.5, 0.75, 1.0, 0.75, 0.5, 0.25, 0.0, 0.25]);
+        // A window as long as the sequence is the whole, and unknown bases are not counted.
+        assert_eq!(gc_profile(b"GNNNA", 0, false), [0.5; 5]);
+        assert_eq!(gc_profile(b"GNNNA", 10, true), [0.5; 5]);
+        assert!(gc_profile(b"", 4, true).is_empty());
+        assert_eq!((map_gc_window(3000), map_gc_window(300), map_gc_window(100_000)), (50, 25, 400));
+    }
 
     #[test]
     fn masses_are_plausible() {

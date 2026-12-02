@@ -172,6 +172,9 @@ pub struct MapOptions {
     pub colors: ColorMode,
     /// Aligned sequences to draw with their differences (see [`AlignmentTrack`]).
     pub alignments: Vec<AlignmentTrack>,
+    /// Plot the GC content along the map: a band inside a circular map, a track under a linear
+    /// one, with bars out from the middle where GC is above half and in where it is below.
+    pub gc_plot: bool,
 }
 
 impl Default for MapOptions {
@@ -196,8 +199,27 @@ impl Default for MapOptions {
             max_labels_per_side: 30,
             colors: ColorMode::Palette,
             alignments: Vec::new(),
+            gc_plot: false,
         }
     }
+}
+
+/// GC content in `samples` equal stretches of a sequence: the mean of the GC profile (see
+/// [`crate::stats::gc_profile`]) over each stretch, so a plot of a long sequence skips no bases
+/// between its samples.
+pub(crate) fn gc_samples(seq: &[u8], circular: bool, samples: usize) -> Vec<f32> {
+    let len = seq.len();
+    if len == 0 || samples == 0 {
+        return Vec::new();
+    }
+    let profile = crate::stats::gc_profile(seq, crate::stats::map_gc_window(len), circular);
+    (0..samples)
+        .map(|k| {
+            let start = k * len / samples;
+            let end = ((k + 1) * len / samples).clamp(start + 1, len);
+            profile[start..end].iter().sum::<f32>() / (end - start) as f32
+        })
+        .collect()
 }
 
 /// Unique cutters among `names` (or the common set when empty), as site marks for a map.
@@ -341,6 +363,26 @@ mod tests {
         assert_eq!(thousands(2686), "2,686");
         assert_eq!(thousands(1_234_567), "1,234,567");
         assert_eq!(thousands(12), "12");
+    }
+
+    #[test]
+    fn a_gc_plot_adds_a_band_to_both_maps() {
+        // Half G then half A: the plot has a bar at nearly every sample.
+        let mut seq = vec![b'G'; 300];
+        seq.extend(vec![b'A'; 300]);
+        let mut doc = Document::new_dna("gc", seq, Topology::Circular);
+        let polygons = |scene: &Scene| scene.items.iter().filter(|i| matches!(i.shape, Shape::Polygon { .. })).count();
+        let plain = render_map(&doc, &MapOptions::default(), &ApproxMeasure);
+        let plotted = render_map(&doc, &MapOptions { gc_plot: true, ..MapOptions::default() }, &ApproxMeasure);
+        assert!(polygons(&plotted) > polygons(&plain) + 100, "{} bars on the circle against {}", polygons(&plotted), polygons(&plain));
+        doc.topology = Topology::Linear;
+        let plain = render_map(&doc, &MapOptions::default(), &ApproxMeasure);
+        let plotted = render_map(&doc, &MapOptions { gc_plot: true, ..MapOptions::default() }, &ApproxMeasure);
+        assert!(polygons(&plotted) > polygons(&plain) + 100, "{} bars on the line against {}", polygons(&plotted), polygons(&plain));
+        assert!(plotted.height > plain.height, "the track makes the linear map taller");
+        // Two samples of the line: the G half and the A half, each blurred a little at the join.
+        let halves = gc_samples(&doc.seq, false, 2);
+        assert!(halves[0] > 0.9 && halves[1] < 0.1, "{halves:?}");
     }
 
     #[test]

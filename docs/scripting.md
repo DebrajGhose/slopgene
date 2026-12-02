@@ -108,6 +108,8 @@ SlopGene's scripts follow the same conventions as its command line.
 |---|---|
 | `open(path) -> Doc` | Open a SnapGene, GenBank, FASTA, FASTQ, trace (.ab1, .scf) or JSON file (the first record when it holds several). |
 | `open_all(path) -> [Doc]` | Every record in a file. |
+| `fetch(accession) -> Doc` | A record from NCBI by accession, such as `"U55762"` or `"P04637"`, with its features. |
+| `fetch(accession, options) -> Doc` | The same with options: `range` (a 1-based range such as `"1000..2500"`) for a stretch of the record, and `revcomp` for the reverse complement. |
 | `new_dna(name, seq) -> Doc` | A new linear DNA document. |
 | `new_dna(name, seq, topology) -> Doc` | A new DNA document that is `"linear"` or `"circular"`. |
 | `from_json(text) -> Doc` | A document from SlopGene document JSON, the format `to_json` writes. |
@@ -196,7 +198,7 @@ doc.save();
 | `doc.save(path) -> string` | Write to a file in the format its extension names (.dna, .gbk, .fasta or .json). |
 | `doc.save(path, format) -> string` | Write in a named format: `"dna"`, `"genbank"`, `"fasta"` or `"json"`. |
 | `doc.render(path) -> string` | Draw the map as SVG, or as PNG when the path ends in .png. |
-| `doc.render(path, options) -> string` | Draw the map with options for width, height, enzymes, dark and colors. |
+| `doc.render(path, options) -> string` | Draw the map with options for width, height, enzymes, dark, colors and gc (true plots the GC content along the map). |
 | `doc.chromatogram(path) -> string` | Draw a sequencing read's chromatogram as SVG, or as PNG when the path ends in .png. |
 | `doc.chromatogram(path, options) -> string` | Draw it with options for width, trace_height, bases_per_row, dark, quality (the bars over the bases) and trimmed (only the bases quality trimming keeps). |
 
@@ -243,6 +245,7 @@ A site cut outside itself (a type IIS enzyme) shows the cut offsets, as in `GGTC
 | `doc.find(pattern) -> [map]` | Matches of a DNA motif on both strands, as maps with start, end, strand and mismatches. |
 | `doc.find(pattern, mismatches) -> [map]` | Matches of a DNA motif with up to this many mismatched bases. |
 | `doc.find_protein(motif) -> [map]` | Matches of a protein motif in all six reading frames. |
+| `doc.gc_windows(window, step) -> [map]` | GC content in percent of each window of `window` bases taken every `step` bases, as maps with start, end and gc. |
 | `doc.orfs() -> [map]` | Open reading frames of at least 75 codons, as maps with start, end, strand, frame and codons. |
 | `doc.orfs(min_codons) -> [map]` | Open reading frames of at least this many codons. |
 | `align(reference, read) -> map` | The alignment of a read to a reference: verdict, identity, coverage, structural changes and each difference. |
@@ -251,6 +254,10 @@ A site cut outside itself (a type IIS enzyme) shows the cut offsets, as in `GGTC
 | `doc.codon_usage(feature, table) -> map` | How a host reads a coding feature: `codons`, `cai`, `gc_percent`, `gc3_percent` and `rare_codons`. |
 | `doc.silent_sites(feature, enzymes) -> [map]` | Silent substitutions of up to two bases that add or remove a site of the enzymes inside a coding feature, each with its `site`, `substitutions`, `codons` and `side_effects`. |
 | `doc.silent_sites(feature, enzymes, max_changes) -> [map]` | The same, with at most this many substitutions per change (1 or 2). |
+| `doc.crispr() -> [map]` | The guide RNAs SpCas9 could use, each with its spacer, PAM, position, strand, cut, GC, the features it cuts inside, how many other places it could cut and what is wrong with it. No efficiency score is given, since the published ones are trained models. |
+| `doc.crispr(options) -> [map]` | The same, with the options `nuclease`, `feature` or `start` and `end` to cut inside, `max_mismatches`, and `against` (a list of documents to look for other sites in). |
+| `contigs(reads) -> map` | Lay overlapping reads over one another and return what they agree on: `contigs`, each with its consensus document, the reads placed in it and the bases they disagree on, and `unplaced` for the reads that joined nothing. |
+| `contigs(reads, options) -> map` | The same, with the options `min_overlap`, `min_identity`, `trim`, `name` and `circular` (close a contig whose two ends overlap). |
 
 DNA motifs may use IUPAC codes such as `N`, `R` and `Y`.
 
@@ -438,8 +445,8 @@ for step in run.steps {
 | `cai(cds, table) -> float` | The codon adaptation index of a coding sequence for a host (Sharp and Li 1987), from 0 to 1. |
 | `codon_tables() -> [map]` | The built-in codon usage tables, each with `key`, `organism`, `aliases` and `taxid`. |
 
-`tm` uses the parameters of SantaLucia (1998) with 50 mM Na+ and 250 nM oligo.
-These are the conditions SnapGene assumes by default.
+`tm` computes the melting temperature at Primer3's default conditions, as `slopgene tm` does.
+Those are 50 mM monovalent salt, 1.5 mM Mg2+, 0.6 mM dNTPs and 50 nM oligo.
 
 ### Utilities
 

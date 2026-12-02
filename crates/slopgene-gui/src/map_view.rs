@@ -62,6 +62,7 @@ fn build_scene(ctx: &egui::Context, tab: &mut DocTab, settings: &ViewSettings, s
         highlight,
         colors: settings.colors,
         alignments,
+        gc_plot: settings.show_gc,
         ..MapOptions::default()
     };
     render_map(&tab.doc, &options, &EguiMeasure { ctx })

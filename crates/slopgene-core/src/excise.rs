@@ -31,6 +31,8 @@ pub struct NearCut {
     pub pos: usize,
     /// Top-strand bases between the cut and the region, 0 for a cut at the region's edge.
     pub distance: usize,
+    /// Whether the cut falls inside the region. Only [`cuts_to_remove`] lists such cuts.
+    pub inside: bool,
     /// The end this cut leaves, and its overhang bases read on the top strand.
     pub end: Overhang,
     pub bases: String,
@@ -52,6 +54,7 @@ impl NearCut {
             "enzyme": self.enzyme,
             "cut": self.pos,
             "distance": self.distance,
+            "inside": self.inside,
             "end": self.end_text(),
             "cuts": self.cuts,
             "vector_cuts": self.vector_cuts,
@@ -306,8 +309,21 @@ pub fn can_join(end: Overhang, bases: &str, piece: &Document) -> bool {
 }
 
 /// The enzymes among `enzymes` that cut closest to `region` on each side, at most `per_side` on
-/// each, nearest first. With a `vector`, each also says how often it cuts the vector.
+/// each, nearest first. With a `vector`, each also says how often it cuts the vector. An enzyme
+/// that cuts inside the region is set apart, as it would cut the region too.
 pub fn nearest_cuts(doc: &Document, region: Span, enzymes: &[&Enzyme], vector: Option<&Document>, per_side: usize) -> NearestCuts {
+    place_cuts(doc, region, enzymes, vector, per_side, false)
+}
+
+/// The enzymes that would take `region` out of the molecule, for a stretch an insert replaces:
+/// the ones that cut inside it come first on the side of its middle they cut in, at distance 0,
+/// and then the ones that cut nearest outside it on each side. Nothing is set apart.
+pub fn cuts_to_remove(doc: &Document, region: Span, enzymes: &[&Enzyme], vector: Option<&Document>, per_side: usize) -> NearestCuts {
+    place_cuts(doc, region, enzymes, vector, per_side, true)
+}
+
+/// Both searches: `within` lets a cut inside the region count, placed by the half it falls in.
+fn place_cuts(doc: &Document, region: Span, enzymes: &[&Enzyme], vector: Option<&Document>, per_side: usize, within: bool) -> NearestCuts {
     let mut found = NearestCuts::default();
     let len = doc.len();
     let circular = doc.is_circular();
@@ -318,37 +334,46 @@ pub fn nearest_cuts(doc: &Document, region: Span, enzymes: &[&Enzyme], vector: O
     let in_donor = cuts_by_enzyme(doc, enzymes);
     let in_vector = vector.filter(|v| v.molecule.is_nucleic()).map(|v| cuts_by_enzyme(v, enzymes));
 
-    // Each enzyme is placed by its cuts: set apart when one falls inside the region, and
-    // otherwise listed on each side at its cut nearest the region there.
+    // Each enzyme is placed by its cuts: set apart when one falls inside the region and inside
+    // cuts do not count, and otherwise listed on each side at its cut nearest the region there.
+    // A cut inside the region, when it counts, is the nearest of all, on the side of the
+    // middle of the region it falls in.
     for enzyme in enzymes {
         let Some(cuts) = in_donor.get(&enzyme.name) else { continue };
         let placed: Vec<Option<(Option<usize>, Option<usize>)>> = cuts.iter().map(|c| distances(region, c.pos, len, circular)).collect();
-        if placed.iter().any(Option::is_none) {
+        if !within && placed.iter().any(Option::is_none) {
             if !found.inside.contains(&enzyme.name) {
                 found.inside.push(enzyme.name.clone());
             }
             continue;
         }
-        // (distance, cut) of the nearest cut before the region and after it.
-        let mut nearest: [Option<(usize, Cut)>; 2] = [None, None];
+        // (distance, cut, inside) of the nearest cut before the region and after it.
+        let mut nearest: [Option<(usize, Cut, bool)>; 2] = [None, None];
         for (cut, place) in cuts.iter().zip(&placed) {
-            let Some((before, after)) = place else { continue };
+            let Some((before, after)) = place else {
+                let rel = (cut.pos % len + len - region.start % len) % len;
+                let slot = &mut nearest[usize::from(rel * 2 >= region.len())];
+                if slot.is_none_or(|(best, _, _)| best > 0) {
+                    *slot = Some((0, *cut, true));
+                }
+                continue;
+            };
             for (slot, distance) in nearest.iter_mut().zip([before, after]) {
                 if let Some(d) = distance
-                    && slot.is_none_or(|(best, _)| *d < best)
+                    && slot.is_none_or(|(best, _, _)| *d < best)
                 {
-                    *slot = Some((*d, *cut));
+                    *slot = Some((*d, *cut, false));
                 }
             }
         }
         let vector_cuts = in_vector.as_ref().map(|counts| counts.get(&enzyme.name).map_or(0, Vec::len));
         for (side, slot) in [&mut found.before, &mut found.after].into_iter().zip(nearest) {
-            let Some((distance, cut)) = slot else { continue };
+            let Some((distance, cut, inside)) = slot else { continue };
             if side.iter().any(|c| c.enzyme == enzyme.name) {
                 continue;
             }
             let (end, bases) = cut_end(doc, &cut);
-            side.push(NearCut { enzyme: enzyme.name.clone(), pos: cut.pos, distance, end, bases, cuts: cuts.len(), vector_cuts });
+            side.push(NearCut { enzyme: enzyme.name.clone(), pos: cut.pos, distance, inside, end, bases, cuts: cuts.len(), vector_cuts });
         }
     }
 
@@ -585,6 +610,25 @@ mod tests {
         assert_eq!(value["before"][0]["enzyme"], "EcoRI");
         assert_eq!(value["after"][0]["distance"], 8);
         assert_eq!(value["after"][0]["end"], "5' GATC");
+    }
+
+    #[test]
+    fn cuts_inside_a_region_to_remove_come_first_on_the_side_they_fall() {
+        // HindIII in the first half of geneX and SalI in its second half. For a stretch an
+        // insert replaces, both count, each on its side, ahead of the enzymes outside it.
+        let mut doc = donor();
+        doc.seq[1200..1206].copy_from_slice(b"AAGCTT");
+        doc.seq[1400..1406].copy_from_slice(b"GTCGAC");
+        let found = cuts_to_remove(&doc, region(), &common(), None, DEFAULT_PER_SIDE);
+        assert!(found.inside.is_empty(), "{:?}", found.inside);
+        let before: Vec<(&str, usize, bool)> = found.before.iter().take(2).map(|c| (c.enzyme.as_str(), c.distance, c.inside)).collect();
+        assert_eq!(before, vec![("HindIII", 0, true), ("EcoRI", 4, false)]);
+        let after: Vec<(&str, usize, bool)> = found.after.iter().take(2).map(|c| (c.enzyme.as_str(), c.distance, c.inside)).collect();
+        assert_eq!(after, vec![("SalI", 0, true), ("BamHI", 8, false)]);
+        assert_eq!(found.to_json()["before"][0]["inside"], true);
+        // The plain search still sets them apart.
+        let plain = nearest_cuts(&doc, region(), &common(), None, DEFAULT_PER_SIDE);
+        assert_eq!(plain.inside, vec!["HindIII".to_string(), "SalI".to_string()]);
     }
 
     #[test]
